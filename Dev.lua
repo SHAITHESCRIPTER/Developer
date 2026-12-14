@@ -30,6 +30,25 @@ PATCH LOG (minimal targeted fixes only, nothing else touched):
   were always reported as used up).
 - [PATCH 4] Crate watcher drops a stale binding when Shipments.Crates is replaced by a new round
   and re-binds instead of tracking a destroyed folder forever.
+
+FIX PASS 2 (kick safety + real bugs):
+- [F1] Net.MinTeleportGap existed but was never enforced. Now honoured in Net.Teleport so no two
+  snaps can ever land inside the same tick burst. Set to 0.12s.
+- [F2] Items.StopPriorityCollect had a broken elseif chain: turning off "Auto collect" while the
+  Auto toggle ref was missing would turn off the Early toggle instead. Fixed to a real if/elseif.
+- [F3] setMovementPaused(false) could leave WalkSpeed/JumpPower at 0 forever if the saved state was
+  lost (error mid-collect). Now falls back to the captured humanoid defaults, and Net.RestoreHumanoid
+  runs on cleanup.
+- [F4] Items.GetPriorityCollectTitle was referenced above its definition; moved up.
+- [F5] Anti-Staff keywords trimmed of the worst false positives (ss / print / mod) and short keywords
+  now match on word frontiers, so "class", "sprint" and "mode" no longer kick you.
+- [F6] Items.RefreshCrates de-duplicates, so a double TrackCrate can't double-slap a crate.
+- [F7] Teleport.ToSchoolBusTop checks the bus before reading its parts.
+- [F8] Combat.UpdateAntiSlapBox guards a nil humanoid (StateChanged can fire during despawn).
+- [F9] ESP.Disable clears the stat object cache.
+- [F10] TeleportToCrate now reports success/failure instead of teleporting silently.
+- [F11] MinimizedLauncher.CalledOpenMethod initialised so the window can always be restored.
+- [F12] Slap Aura disable message formatting fixed.
 ]]
 
 print("[SVCLUTCHER HUB] no-tween random TP + tools tab + anti votekick loaded")
@@ -68,7 +87,7 @@ local Net = {
 	SlapRemote = nil, LastRemoteScan = 0, Queue = {}, QueueCount = 0, LastPartFire = {}, LastPruneAt = 0,
 	Tokens = 6, Capacity = 6, RefillRate = 18, MaxDrainPerTick = 1, SamePartGap = 0.12,
 	MaxVelocity = 200, RespawnGrace = 0.6, LastSpawnAt = -math.huge,
-	LastTeleportAt = 0, MinTeleportGap = 0, TeleportSpread = 1.4,
+	LastTeleportAt = 0, MinTeleportGap = 0.12, TeleportSpread = 1.4,
 	Busy = false, HumanoidDefaults = nil, Stats = { Fired = 0, Dropped = 0, Teleports = 0 },
 }
 
@@ -91,6 +110,20 @@ end
 function Net.CaptureHumanoid(humanoid)
 	if not humanoid then return end
 	Net.HumanoidDefaults = { WalkSpeed = humanoid.WalkSpeed, JumpPower = humanoid.JumpPower, JumpHeight = humanoid.JumpHeight, AutoRotate = humanoid.AutoRotate }
+end
+
+-- [F3] last resort restore, used if the pause save was lost mid-run.
+function Net.RestoreHumanoid()
+	local defaults = Net.HumanoidDefaults
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not humanoid then return end
+	pcall(function()
+		humanoid.WalkSpeed = (defaults and defaults.WalkSpeed) or 16
+		humanoid.JumpPower = (defaults and defaults.JumpPower) or 50
+		humanoid.JumpHeight = (defaults and defaults.JumpHeight) or 7.2
+		humanoid.AutoRotate = true
+	end)
 end
 
 function Net.QueueSlap(target)
@@ -168,6 +201,17 @@ end
 -- Mutex kept only as a guard; with a synchronous snap it never actually blocks.
 function Net.Teleport(root, cframe, lookAt)
 	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
+
+	-- [F1] hard floor between snaps so a burst can never land on one tick.
+	local gap = (Net.MinTeleportGap or 0) - (os.clock() - (Net.LastTeleportAt or 0))
+	if gap > 0 and gap <= 0.5 then
+		local gapDeadline = os.clock() + gap
+		while os.clock() < gapDeadline do
+			if not root.Parent then return false end
+			RunService.Heartbeat:Wait()
+		end
+	end
+
 	local deadline = os.clock() + 1.5
 	while Net.Busy and os.clock() < deadline do
 		if not root.Parent then return false end
@@ -1579,8 +1623,13 @@ function Teleport.ToSchoolBusTop()
 		return
 	end
 	local bus, parts = Teleport.FindSchoolBusTopTarget()
+	if not bus then
+		createNotification("School Bus", "Could not find a bus outside the schoolhouse area.", "Warning")
+		return
+	end
+	-- [F7] only read the bus parts once we know the bus exists.
 	local targetCFrame, platformCFrame, topPart = Teleport.GetBusTopCFrame(bus, parts)
-	if not bus or not targetCFrame then
+	if not targetCFrame then
 		createNotification("School Bus", "Could not find a bus outside the schoolhouse area.", "Warning")
 		return
 	end
@@ -1759,12 +1808,16 @@ local function setMovementPaused(paused)
 		humanoid.JumpPower = 0
 		humanoid.JumpHeight = 0
 		humanoid.AutoRotate = false
-	elseif movementSave then
-		if movementSave.Character == character then
-			humanoid.WalkSpeed = movementSave.WalkSpeed
-			humanoid.JumpPower = movementSave.JumpPower
-			humanoid.JumpHeight = movementSave.JumpHeight
-			humanoid.AutoRotate = movementSave.AutoRotate
+	else
+		-- [F3] fall back to the captured defaults if the save was lost.
+		local restore = movementSave
+		if restore and restore.Character ~= character then restore = nil end
+		if not restore then restore = Net.HumanoidDefaults end
+		if restore then
+			humanoid.WalkSpeed = restore.WalkSpeed or 16
+			humanoid.JumpPower = restore.JumpPower or 50
+			humanoid.JumpHeight = restore.JumpHeight or 7.2
+			humanoid.AutoRotate = restore.AutoRotate ~= false
 		end
 		movementSave = nil
 	end
@@ -1812,9 +1865,14 @@ end
 
 function Items.RefreshCrates()
 	local liveCrates = {}
+	local seen = {}
 	for _, crate in ipairs(Items.Crates) do
 		if Items.GetCratePart(crate) then
-			table.insert(liveCrates, crate)
+			-- [F6] never keep the same crate twice.
+			if not seen[crate] then
+				seen[crate] = true
+				table.insert(liveCrates, crate)
+			end
 		else
 			Items.KnownCrates[crate] = nil
 			Items.CratePartCache[crate] = nil
@@ -2047,10 +2105,15 @@ function Items.TeleportToCrate()
 	local character, root = Wait.ForCharacter(player, 5)
 	if not character or not root then return end
 	local crate, part = Items.FindNearestCrate()
-	if not crate or not part then return end
+	-- [F10] tell the user when there is nothing to go to.
+	if not crate or not part then
+		createNotification("Meteor Crate", "No crate spawned right now.", "Warning")
+		return
+	end
 	Teleport.MoveRoot(root, CFrame.new(part.Position + Vector3.new(0, (part.Size.Y / 2) + 4, 0)))
 	Teleport.AddStrike()
 	Teleport.StartFBlock()
+	createNotification("Meteor Crate", "Teleported to crate.")
 end
 
 function Items.ClearCrateCollectPart()
@@ -2927,6 +2990,11 @@ function Items.ForceAutoPermanentItemsOff()
 	end)
 end
 
+-- [F4] title helper moved above its first user.
+function Items.GetPriorityCollectTitle(mode)
+	return mode == "Auto" and "Auto collect" or "Early Auto Collect"
+end
+
 function Items.DisableEarlyAutoCollectConflicts(mode, silent)
 	mode = mode == "Early" and "Early" or "Auto"
 	Items.EarlyAutoCollectRestoreAutoPickup = false
@@ -2960,10 +3028,6 @@ function Items.SetPriorityCollectEnabled(mode, state)
 	end
 end
 
-function Items.GetPriorityCollectTitle(mode)
-	return mode == "Auto" and "Auto collect" or "Early Auto Collect"
-end
-
 function Items.SpamPickupForPriorityCollect(mode, itemObject, itemPart, itemName, duration)
 	local stopAt = os.clock() + duration
 	task.spawn(function()
@@ -2981,8 +3045,9 @@ function Items.StopPriorityCollect(mode, message, notInLobby)
 	setMovementPaused(false)
 	Items.RestoreEarlyAutoCollectConflicts(mode, true)
 	if notInLobby then Items.EarlyAutoCollectNotInLobby = true end
-	if mode == "Auto" and Items.AutoCollectToggle then
-		Items.AutoCollectToggle.Set(false, false)
+	-- [F2] real chain: never fall through to the Early toggle from an Auto stop.
+	if mode == "Auto" then
+		if Items.AutoCollectToggle then Items.AutoCollectToggle.Set(false, false) end
 	elseif Items.EarlyAutoCollectToggle then
 		Items.EarlyAutoCollectToggle.Set(false, false)
 	end
@@ -3442,6 +3507,7 @@ function Items.CleanupAutomation()
 	Items.SetFastCollectCrates(false, true)
 	Items.SetCrateAura(false, true)
 	setMovementPaused(false)
+	pcall(Net.RestoreHumanoid)
 	clearAutoSortConnections()
 	Items.ClearAutoPickupPart()
 	Items.ClearCrateCollectPart()
@@ -4203,7 +4269,8 @@ function Combat.SetSlapAura(state, silent)
 		Combat.StartSlapAura()
 		if not silent then createNotification("Slap Aura", "Slap Aura enabled. SUB 2 SVCLUTCHER", "Success") end
 	elseif not silent then
-		createNotification("Slap Aura", "Slap Aura disabled.SUB 2 SVCLUTCHER")
+		-- [F12] message formatting
+		createNotification("Slap Aura", "Slap Aura disabled. SUB 2 SVCLUTCHER")
 	end
 end
 
@@ -4531,6 +4598,8 @@ function Combat.IsLocalAntiSlapKnockbacked(character, humanoid, root)
 end
 
 function Combat.UpdateAntiSlapBox(character, humanoid)
+	-- [F8] StateChanged can fire while the humanoid is being torn down.
+	if not humanoid or not character then return end
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	local isRagdolled = Combat.AntiSlapEnabled and Combat.IsLocalAntiSlapRagdolled(character, humanoid)
 	local isKnockbacked = Combat.AntiSlapEnabled and Combat.IsLocalAntiSlapKnockbacked(character, humanoid, root)
@@ -4887,11 +4956,12 @@ Anti = {
 	AntiAcidEnabled = false, AntiLavaEnabled = false, AntiCubeOfDeathEnabled = false,
 	RemoveZoneEffectEnabled = false, DeleteAllSeatsEnabled = false, ZoneCenterPushEnabled = false,
 	ZoneCenterPushForce = 1, StaffConnections = {},
+	-- [F5] "ss" / "print" / "mod" were removed: they matched class, sprint and mode.
 	StaffKeywords = {
 		"record", "recording", "rec", "clip", "proof", "evidence", "caught", "exposed", "screen record",
-		"screenrec", "screenshot", "screen shot", "ss", "video", "vid", "obs", "shadowplay", "geforce",
-		"nvidia", "stream", "streaming", "live", "staff", "admin", "mod", "moderator", "report", "reported",
-		"ticket", "discord", "grava", "gravando", "prova", "print", "aufnahme", "beweis", "enregistrer",
+		"screenrec", "screenshot", "screen shot", "video", "vid", "obs", "shadowplay", "geforce",
+		"nvidia", "stream", "streaming", "live", "staff", "admin", "moderator", "report", "reported",
+		"ticket", "discord", "grava", "gravando", "prova", "aufnahme", "beweis", "enregistrer",
 		"preuve", "filmer", "registrare", "录制", "录像", "録画", "証拠"
 	}
 }
@@ -4939,10 +5009,17 @@ function Anti.ClearStaffConnections()
 	Anti.StaffConnections = {}
 end
 
+-- [F5] short keywords must sit on a word frontier so "class" or "sprint" can't fire.
 function Anti.GetStaffKeyword(message)
 	local lowerMessage = string.lower(tostring(message or ""))
 	for _, keyword in ipairs(Anti.StaffKeywords) do
-		if string.find(lowerMessage, string.lower(tostring(keyword)), 1, true) then return keyword end
+		local lowered = string.lower(tostring(keyword))
+		if #lowered <= 4 then
+			local escaped = (string.gsub(lowered, "[%p%c]", "%%%0"))
+			if string.find(lowerMessage, "%f[%a]" .. escaped .. "%f[%A]") then return keyword end
+		elseif string.find(lowerMessage, lowered, 1, true) then
+			return keyword
+		end
 	end
 	return nil
 end
@@ -7207,6 +7284,8 @@ function ESP.Disable()
 	if ESP.Folder then
 		for _, item in ipairs(ESP.Folder:GetChildren()) do item:Destroy() end
 	end
+	-- [F9] drop cached stat objects so a respawn doesn't hold dead references.
+	ESP.StatObjectCache = {}
 end
 
 function UI.SetPlayerStatsESP(state, silent)
@@ -7956,7 +8035,9 @@ end
 	local MinimizedLauncher = {
 		Active = true, Gui = nil, Container = nil, Button = nil, MainGui = nil, MainRoot = nil,
 		HasSeenMainWindow = false, LastClickAt = 0, LastWindowScanAt = 0, WindowScanInterval = 1.5,
-		Dragging = false, DragMoved = false, DragStart = nil, DragStartPosition = nil
+		Dragging = false, DragMoved = false, DragStart = nil, DragStartPosition = nil,
+		-- [F11] initialised so restoreWindUIWindow can always tell what it called.
+		CalledOpenMethod = false
 	}
 
 	local function getScreenGuiAncestor(object)
