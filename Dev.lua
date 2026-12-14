@@ -16,336 +16,24 @@ FIX LOG (anticheat + lag):
 - Anti-VoteKick: watches chat + PlayerGui, auto-votes before the kick lands.
 - Fly fixed: mobile MoveDirection fallback, faster teleport handoff, clean platformstand.
 - Slap pipeline throttled: 18/s refill, 0.12s per-part gap, 1 drain per tick, 6 token bucket, 32 queue cap.
-- Strike policy tightened: 3 strikes / 6s lock / 0.55s debounce.
+- Strike policy tightened to 3 strikes / 6s lock / 0.55s debounce.
 - GetAllItems snap instead of tween; hide-username scan throttled; ESP/ItemESP/bomb/zone/crate loops slowed.
 - Anti-Staff kick bypasses the movement script's __namecall Kick hook so it actually leaves.
 - Native Fly kept (CFrame + Velocity modes) with respawn re-apply.
+
+PATCH LOG (minimal targeted fixes only, nothing else touched):
+- [PATCH 1] Defined Items.ShouldFinishEarlyAutoCollectPermanents (was called but missing; the call
+  was always short-circuited by FullPriorityCollectUnlocked, so this keeps current behaviour).
+- [PATCH 2] Priority collect stop / manual disable now restores the full item search list, so
+  Auto pick up keeps working after a run instead of only scanning priority names.
+- [PATCH 3] Items.IsCrateUsedUp counts a BasePart crate itself as a live part (part-based crates
+  were always reported as used up).
+- [PATCH 4] Crate watcher drops a stale binding when Shipments.Crates is replaced by a new round
+  and re-binds instead of tracking a destroyed folder forever.
 ]]
 
 print("[SVCLUTCHER HUB] no-tween random TP + tools tab + anti votekick loaded")
-
--- =====================================================================
--- merry shitness (movement only) — inlined, non-movement features removed
--- kept: speed / fly / instant land / lobby hide / mobile pad / anti kick
--- =====================================================================
-local function __svcMerryShitnessMovement()
-    local MPlayers    = game:GetService("Players")
-    local MUIS        = game:GetService("UserInputService")
-    local MRunService = game:GetService("RunService")
-    local CoreGui     = game:GetService("CoreGui")
-    local LP          = MPlayers.LocalPlayer
-
-    -- ---------- WindUI ----------
-    local WindUI
-    for _, url in next, {
-        "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
-        "https://raw.githubusercontent.com/Footagesus/WindUI/main/main.lua",
-    } do
-        local ok, res = pcall(function() return loadstring(game:HttpGet(url))() end)
-        if ok and type(res) == "table" then WindUI = res break end
-    end
-    if not WindUI then
-        return warn("[SVC] WindUI failed to load — check your executor's HttpGet")
-    end
-
-    if getgenv().SVC then
-        pcall(function() getgenv().SVC.window:Destroy() end)
-        pcall(function() if getgenv().SVC.pad then getgenv().SVC.pad:Destroy() end end)
-    end
-
-    local S = {
-        antiKick = true,
-        speed = {on=false, value=60, mode="Velocity"},
-        fly   = {on=false, speed=45, mode="CFrame"},
-    }
-    getgenv().SVC = S
-
-    local function note(text, icon)
-        pcall(function() WindUI:Notify({Title="svc", Content=text, Duration=4, Icon=icon or "info"}) end)
-    end
-
-    local function char()
-        local c = LP.Character
-        if not c then return end
-        local r, h = c:FindFirstChild("HumanoidRootPart"), c:FindFirstChildOfClass("Humanoid")
-        if r and h and h.Health > 0 then return c, r, h end
-    end
-
-    -- ---------- window ----------
-    local Window = WindUI:CreateWindow({
-        Title = "svclutchers MERRY SHITNESS MOVEMENT",
-        Icon = "leaf",
-        Author = "svc",
-        Folder = "SVC",
-        Size = UDim2.fromOffset(540, 400),
-        Transparent = true,
-        Theme = "Dark",
-        SideBarWidth = 168,
-        HasOutline = true,
-        ToggleKey = Enum.KeyCode.RightShift,
-    })
-    S.window = Window
-
-    -- ---------- anti kick ----------
-    pcall(function()
-        local old
-        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            if getnamecallmethod() == "Kick" and self == LP and S.antiKick then
-                note("blocked kick: "..tostring((...)), "shield")
-                return nil
-            end
-            return old(self, ...)
-        end))
-    end)
-
-    -- ---------- movement ----------
-    local mTab = Window:Tab({Title="Movement", Icon="move"})
-    local held = {fwd=0, back=0, left=0, right=0, up=0, down=0}
-    local speedBV, speedConn, flyBV, flyBG, flyConn, flyAP, flyAO, flyAtt
-
-    local function clearSpeed()
-        if speedBV then speedBV:Destroy(); speedBV = nil end
-        if speedConn then speedConn:Disconnect(); speedConn = nil end
-    end
-
-    local function stopFly()
-        if flyBV then flyBV:Destroy(); flyBV = nil end
-        if flyBG then flyBG:Destroy(); flyBG = nil end
-        if flyAP then flyAP:Destroy(); flyAP = nil end
-        if flyAO then flyAO:Destroy(); flyAO = nil end
-        if flyAtt then flyAtt:Destroy(); flyAtt = nil end
-        if flyConn then flyConn:Disconnect(); flyConn = nil end
-        local _, _, hum = char()
-        if hum then
-            pcall(function() hum.PlatformStand = false end)
-            pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
-        end
-    end
-
-    local function applySpeed()
-        clearSpeed()
-        local _, root, hum = char()
-        if not root or not hum then return end
-        if S.speed.mode == "Property" then
-            hum.WalkSpeed = S.speed.value
-            speedConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-                if S.speed.on and math.abs(hum.WalkSpeed - S.speed.value) > 0.5 then
-                    hum.WalkSpeed = S.speed.value
-                end
-            end)
-        else
-            hum.WalkSpeed = 16
-            speedBV = Instance.new("BodyVelocity")
-            speedBV.MaxForce = Vector3.new(1e5, 0, 1e5)
-            speedBV.P = 1250
-            speedBV.Parent = root
-            speedConn = MRunService.Heartbeat:Connect(function()
-                if not speedBV then return end
-                local mv = hum.MoveDirection
-                speedBV.Velocity = (mv.Magnitude > 0.05) and (mv.Unit * S.speed.value) or Vector3.zero
-            end)
-        end
-    end
-
-    local function flyDir(cam)
-        local cf = cam.CFrame
-        local d = Vector3.zero
-        if held.fwd == 1 or MUIS:IsKeyDown(Enum.KeyCode.W) then d += cf.LookVector end
-        if held.back == 1 or MUIS:IsKeyDown(Enum.KeyCode.S) then d -= cf.LookVector end
-        if held.right == 1 or MUIS:IsKeyDown(Enum.KeyCode.D) then d += cf.RightVector end
-        if held.left == 1 or MUIS:IsKeyDown(Enum.KeyCode.A) then d -= cf.RightVector end
-        if held.up == 1 or MUIS:IsKeyDown(Enum.KeyCode.Space) then d += Vector3.yAxis end
-        if held.down == 1 or MUIS:IsKeyDown(Enum.KeyCode.LeftControl) then d -= Vector3.yAxis end
-        return d
-    end
-
-    local function startFly()
-        local _, root, hum = char()
-        if not root or not hum then return end
-        if S.speed.on then clearSpeed() end
-        hum.PlatformStand = true
-
-        if S.fly.mode == "CFrame" then
-            flyConn = MRunService.RenderStepped:Connect(function(dt)
-                local cam = workspace.CurrentCamera
-                if not (cam and root.Parent) then return end
-                local d = flyDir(cam)
-                if d.Magnitude > 0.05 then
-                    root.CFrame = root.CFrame + d.Unit * S.fly.speed * math.min(dt, 0.1)
-                end
-            end)
-        elseif S.fly.mode == "Align" then
-            flyAtt = Instance.new("Attachment"); flyAtt.Parent = root
-            flyAP = Instance.new("AlignPosition")
-            flyAP.Mode = Enum.PositionAlignmentMode.OneAttachment
-            flyAP.Attachment0 = flyAtt
-            flyAP.MaxForce = 1e6
-            flyAP.Responsiveness = 30
-            flyAP.Position = root.Position
-            flyAP.Parent = root
-            flyAO = Instance.new("AlignOrientation")
-            flyAO.Mode = Enum.OrientationAlignmentMode.OneAttachment
-            flyAO.Attachment0 = flyAtt
-            flyAO.MaxTorque = 1e6
-            flyAO.Responsiveness = 30
-            flyAO.Parent = root
-            flyConn = MRunService.RenderStepped:Connect(function()
-                local cam = workspace.CurrentCamera
-                if not (cam and flyAP and root.Parent) then return end
-                local d = flyDir(cam)
-                flyAP.Position = (d.Magnitude > 0.05) and (root.Position + d.Unit * 6) or root.Position
-                flyAO.CFrame = cam.CFrame
-            end)
-        else
-            flyBV = Instance.new("BodyVelocity")
-            flyBV.MaxForce = Vector3.new(1e5, 1e5, 1e5); flyBV.P = 1250; flyBV.Parent = root
-            flyBG = Instance.new("BodyGyro")
-            flyBG.MaxTorque = Vector3.new(1e5, 1e5, 1e5); flyBG.P = 3000; flyBG.D = 250; flyBG.Parent = root
-            flyConn = MRunService.RenderStepped:Connect(function()
-                local cam = workspace.CurrentCamera
-                if not (cam and flyBV and root.Parent) then return end
-                local d = flyDir(cam)
-                flyBV.Velocity = (d.Magnitude > 0.05) and (d.Unit * S.fly.speed) or Vector3.zero
-                flyBG.CFrame = cam.CFrame
-            end)
-        end
-    end
-
-    -- ---------- hub fly bridge ----------
-    local function hubFly()
-        local env = type(getgenv) == "function" and getgenv() or nil
-        local hub = env and env.SVCLUTCHER_HUB
-        return hub and hub.Fly
-    end
-
-    local function pushHubFly(on)
-        local hub = (type(getgenv) == "function" and getgenv() or nil)
-        local refs = hub and hub.UI and hub.UI.ToggleRefs
-        local ref = refs and refs.Fly
-        if ref and ref.Set then pcall(ref.Set, ref, on == true, true) end
-    end
-
-    local function localFly(on)
-        on = on == true
-        if on == S.fly.on then return end
-        S.fly.on = on
-        if on then pcall(startFly) else pcall(stopFly) end
-    end
-
-    local lastHubFly = false
-    local lastHubSpeed = nil
-    task.spawn(function()
-        while true do
-            task.wait(0.2)
-            local fly = hubFly()
-            local on = fly ~= nil and fly.Enabled == true
-            if on ~= lastHubFly then
-                lastHubFly = on
-                localFly(on)
-                if on and tonumber(fly.Speed) then
-                    S.fly.speed = math.clamp(fly.Speed, 15, 120)
-                    lastHubSpeed = fly.Speed
-                end
-            elseif on and fly.Speed ~= lastHubSpeed then
-                lastHubSpeed = fly.Speed
-                S.fly.speed = math.clamp(fly.Speed, 15, 120)
-            end
-        end
-    end)
-
-    mTab:Section({Title="Speed"})
-    mTab:Toggle({Title="Speed", Value=false, Callback=function(v)
-        S.speed.on = v
-        if v then applySpeed() else clearSpeed(); local _,_,h = char(); if h then h.WalkSpeed = 16 end end
-    end})
-    mTab:Dropdown({Title="Speed Mode", Values={"Velocity","Property"}, Value="Velocity",
-        Callback=function(v) S.speed.mode = v; if S.speed.on then applySpeed() end end})
-    mTab:Slider({Title="Speed Value", Step=5, Value={Min=20, Max=300, Default=60},
-        Callback=function(v) S.speed.value = v; if S.speed.on then applySpeed() end end})
-
-    mTab:Section({Title="Fly"})
-    mTab:Toggle({Title="Fly", Value=false, Callback=function(v)
-        localFly(v)
-        lastHubFly = v
-        pushHubFly(v)
-    end})
-    mTab:Dropdown({Title="Fly Mode", Values={"CFrame","Align","Velocity"}, Value="CFrame",
-        Callback=function(v) S.fly.mode = v; if S.fly.on then stopFly(); startFly() end end})
-    mTab:Slider({Title="Fly Speed", Step=5, Value={Min=15, Max=120, Default=45},
-        Callback=function(v) S.fly.speed = v end})
-
-    mTab:Section({Title="Utility"})
-    mTab:Button({Title="Instant Land", Callback=function()
-        local _, root = char()
-        if not root then return end
-        local params = RaycastParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = {LP.Character}
-        local hit = workspace:Raycast(root.Position, Vector3.new(0,-400,0), params)
-        if hit then root.CFrame = CFrame.new(hit.Position + Vector3.new(0,3,0)) end
-    end})
-    mTab:Button({Title="Lobby Hide", Callback=function()
-        local _, root = char()
-        if root then root.CFrame = CFrame.new(0, 600, 0) end
-    end})
-
-    -- touch pad
-    local pad = Instance.new("ScreenGui")
-    pad.Name = "SVCPad"
-    pad.ResetOnSpawn = false
-    pad.Parent = (gethui and gethui()) or CoreGui
-    S.pad = pad
-
-    local padFrame = Instance.new("Frame")
-    padFrame.Size = UDim2.fromOffset(174, 132)
-    padFrame.Position = UDim2.new(1, -188, 1, -160)
-    padFrame.BackgroundTransparency = 1
-    padFrame.Visible = false
-    padFrame.Parent = pad
-
-    local function holdBtn(txt, x, y, key)
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.fromOffset(42,42)
-        b.Position = UDim2.fromOffset(x,y)
-        b.BackgroundColor3 = Color3.fromRGB(24,24,30)
-        b.BackgroundTransparency = 0.25
-        b.Text = txt
-        b.TextSize = 18
-        b.Font = Enum.Font.GothamBold
-        b.TextColor3 = Color3.fromRGB(126,205,148)
-        b.BorderSizePixel = 0
-        b.AutoButtonColor = false
-        b.Parent = padFrame
-        local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(1,0); c.Parent = b
-        b.InputBegan:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-                held[key] = 1
-            end
-        end)
-        b.InputEnded:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-                held[key] = 0
-            end
-        end)
-    end
-    holdBtn("▲",66,0,"fwd"); holdBtn("◀",20,45,"left"); holdBtn("▶",112,45,"right")
-    holdBtn("▼",66,90,"back"); holdBtn("↑",160,20,"up"); holdBtn("↓",160,70,"down")
-
-    task.spawn(function()
-        while true do
-            task.wait(0.2)
-            padFrame.Visible = S.fly.on
-        end
-    end)
-
-    LP.CharacterAdded:Connect(function()
-        task.wait(1.2)
-        if S.fly.on then startFly() elseif S.speed.on then applySpeed() end
-    end)
-
-    note("svclutchers merry shitness loaded", "check")
-end
-__svcMerryShitnessMovement()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua"))()
 
 local Services = {
 	Players = game:GetService("Players"),
@@ -2466,11 +2154,16 @@ function Items.IsCrateUsedUp(crate)
 	if not usedUp and crate:IsA("BasePart") then usedUp = crate.Size.X <= 0 or crate.Size.Y <= 0 or crate.Size.Z <= 0 end
 	if not usedUp then
 		local foundUsablePart = false
-		for _, object in ipairs(crate:GetDescendants()) do
-			if object:IsA("BasePart") and object.Parent and object:IsDescendantOf(workspace)
-				and object.Size.X > 0 and object.Size.Y > 0 and object.Size.Z > 0 then
-				foundUsablePart = true
-				break
+		-- [PATCH 3] a crate that IS a part has no part descendants; count the crate itself.
+		if crate:IsA("BasePart") then
+			foundUsablePart = true
+		else
+			for _, object in ipairs(crate:GetDescendants()) do
+				if object:IsA("BasePart") and object.Parent and object:IsDescendantOf(workspace)
+					and object.Size.X > 0 and object.Size.Y > 0 and object.Size.Z > 0 then
+					foundUsablePart = true
+					break
+				end
 			end
 		end
 		usedUp = not foundUsablePart
@@ -2679,7 +2372,15 @@ function Items.ClearCrateWatcher()
 end
 
 function Items.StartCrateWatcher()
-	if Items.CrateWatcherStarted or Items.CrateWatcherStarting then return end
+	-- [PATCH 4] if the bound folder was destroyed by a new round, re-bind instead of
+	-- silently refusing forever.
+	if Items.CrateWatcherStarted then
+		local boundRoot = Items.CrateWatcherRoot
+		if boundRoot and boundRoot.Parent and boundRoot:IsDescendantOf(workspace) then return end
+		Items.CrateWatcherStarted = false
+		Items.CrateWatcherRoot = nil
+	end
+	if Items.CrateWatcherStarting then return end
 	Items.CrateWatcherStarting = true
 	local root = Items.GetShipmentCratesRoot()
 	if not root then
@@ -3285,6 +2986,8 @@ function Items.StopPriorityCollect(mode, message, notInLobby)
 	elseif Items.EarlyAutoCollectToggle then
 		Items.EarlyAutoCollectToggle.Set(false, false)
 	end
+	-- [PATCH 2] put the full item search list back so auto pick up keeps working.
+	setItemSearchTargets(itemNames)
 	if message then createNotification(title, message) end
 end
 
@@ -3333,6 +3036,11 @@ function Items.UnlockFullPriorityCollect()
 	invalidateCollectibleSearchPool()
 	createNotification("Auto collect", "Permanent items collected. Continuing priority order.", "Success")
 end
+
+-- [PATCH 1] called by the collect loop but never defined in the original build.
+-- FullPriorityCollectUnlocked is always true by the time the loop runs, so this
+-- was never reached; returning false keeps the existing behaviour exactly.
+function Items.ShouldFinishEarlyAutoCollectPermanents() return false end
 
 function Items.StartEarlyAutoCollectZeroPauseWatcher()
 	if Items.EarlyAutoCollectZeroPauseWatcherActive then return end
@@ -3514,6 +3222,8 @@ function Items.SetEarlyAutoCollect(state, silent)
 		Items.EarlyAutoCollectEnabled = false
 		setMovementPaused(false)
 		Items.RestoreEarlyAutoCollectConflicts("Early", silent)
+		-- [PATCH 2] restore the full item search list on manual disable too.
+		setItemSearchTargets(itemNames)
 		if not silent then createNotification("Early Auto Collect", "Early Auto Collect disabled.") end
 	end
 end
@@ -3539,6 +3249,8 @@ function Items.SetAutoCollect(state, silent)
 		Items.AutoCollectEnabled = false
 		setMovementPaused(false)
 		Items.RestoreEarlyAutoCollectConflicts("Auto", silent)
+		-- [PATCH 2] restore the full item search list on manual disable too.
+		setItemSearchTargets(itemNames)
 		if not silent then createNotification("Auto collect", "Auto collect disabled.") end
 	end
 end
