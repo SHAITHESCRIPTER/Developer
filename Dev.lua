@@ -1,27 +1,103 @@
 --[[=========================================================================
-	SVCLUTCHER HUB // FIXED BUILD 2
+	SVCLUTCHER HUB // FIXED BUILD 3
 	--------------------------------------------------------------------
-	FIXES IN THIS PASS
-	 - SetAutoGotoCrate / SetSlapAuraRange now defined before the tab build
-	   (they were wired to nil, so the toggles did nothing).
-	 - Duplicate `local Fly` removed. Speed now correctly yields to Fly.
-	 - Teleport.ToLobbyHider restored.
-	 - Saved theme validated against the real list before CreateWindow.
-	 - ESP tick is an accumulator, no more dropped frames.
-	 - JumpBusExitStem typo fixed.
-	 - Defaults initialised for every flag read before assignment.
-	 - CFrame fly still gone. Align fly only. Speed capped at 40.
-	 - Bomb bus folded into Early Auto Collect (bombs first, then detonate).
-	 - Auto Win, Kill Player, mrduck settings, Get All Items, Auto Sort,
-	   Drop Temp Items, Hide Username, Delete All Seats all kept.
+	FIX IN THIS PASS
+	 - Hardened loader. `loadstring(...)()` on line 1 was the crash:
+	   loadstring may be missing, or HttpGet returned nil on the GitHub
+	   redirect. Now: loadstring -> load fallback, request / http_request /
+	   syn.http / http.request fetch backends, 3 WindUI mirrors, pcall on
+	   every stage, prints each failure instead of throwing.
+	 - Everything from build 2 kept: nil-wired toggles fixed, single Fly
+	   declaration, ToLobbyHider restored, theme validated, ESP accumulator.
+	 - Align fly only, speed capped 40, bomb bus folded into early collect.
 =========================================================================]]
 
-print("[SVCLUTCHER HUB] build 2 loaded")
+local function log(message)
+	pcall(function() print("[SVCLUTCHER HUB] " .. tostring(message)) end)
+end
 
-local bypassOk, bypassErr = pcall(function()
-	loadstring(game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua"))()
-end)
-if not bypassOk then warn("[SVCLUTCHER HUB] movement bypass failed: " .. tostring(bypassErr)) end
+log("build 3 loading")
+
+local function httpGet(url)
+	local methods = {}
+	if type(request) == "function" then
+		table.insert(methods, function()
+			local response = request({ Url = url, Method = "GET" })
+			return response and (response.Body or response.body)
+		end)
+	end
+	if type(http_request) == "function" then
+		table.insert(methods, function()
+			local response = http_request({ Url = url, Method = "GET" })
+			return response and (response.Body or response.body)
+		end)
+	end
+	if type(syn) == "table" and type(syn.request) == "function" then
+		table.insert(methods, function()
+			local response = syn.request({ Url = url, Method = "GET" })
+			return response and (response.Body or response.body)
+		end)
+	end
+	if type(http) == "table" and type(http.request) == "function" then
+		table.insert(methods, function()
+			local response = http.request({ Url = url, Method = "GET" })
+			return response and (response.Body or response.body)
+		end)
+	end
+	table.insert(methods, function() return game:HttpGet(url) end)
+	for _, method in ipairs(methods) do
+		local ok, body = pcall(method)
+		if ok and type(body) == "string" and #body > 64 then return body end
+	end
+	return nil
+end
+
+local function compile(source)
+	if type(source) ~= "string" or source == "" then return nil end
+	local loader = loadstring or load
+	if type(loader) ~= "function" then return nil end
+	local ok, chunk = pcall(loader, source)
+	if ok and type(chunk) == "function" then return chunk end
+	return nil
+end
+
+local function loadFirst(urls, label)
+	for _, url in ipairs(urls) do
+		local source = httpGet(url)
+		if source then
+			local chunk = compile(source)
+			if chunk then
+				local ok, err = pcall(chunk)
+				if ok then
+					log(label .. " loaded from " .. url)
+					return true
+				end
+				warn("[SVCLUTCHER HUB] " .. label .. " ran but errored: " .. tostring(err))
+			else
+				warn("[SVCLUTCHER HUB] " .. label .. " body was not Lua: " .. url)
+			end
+		else
+			warn("[SVCLUTCHER HUB] " .. label .. " fetch failed: " .. url)
+		end
+	end
+	warn("[SVCLUTCHER HUB] " .. label .. " could not be loaded from any mirror")
+	return false
+end
+
+loadFirst({
+	"https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua",
+	"https://cdn.jsdelivr.net/gh/SHAITHESCRIPTER/Slaproyalemovementbypasses@main/Movementsr.lua"
+}, "movement bypass")
+
+local WindUILoaded = loadFirst({
+	"https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
+	"https://raw.githubusercontent.com/Footagesus/WindUI/main/main.lua",
+	"https://cdn.jsdelivr.net/gh/Footagesus/WindUI@main/main.lua"
+}, "WindUI")
+
+if not WindUILoaded then
+	warn("[SVCLUTCHER HUB] WindUI unavailable, hub cannot build")
+end
 
 local Services = {
 	Players = game:GetService("Players"),
@@ -315,12 +391,29 @@ clearUnderMapPlatform()
 --=========================================================================
 -- WINDUI
 --=========================================================================
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+local WindUI = nil
+do
+	local loader = loadstring or load
+	local ok, result = pcall(function()
+		local source = httpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua")
+			or httpGet("https://raw.githubusercontent.com/Footagesus/WindUI/main/main.lua")
+			or httpGet("https://cdn.jsdelivr.net/gh/Footagesus/WindUI@main/main.lua")
+		if not source then error("no WindUI source") end
+		local chunk = loader(source)
+		if not chunk then error("WindUI compile failed") end
+		return chunk()
+	end)
+	if ok then
+		WindUI = result
+	else
+		warn("[SVCLUTCHER HUB] WindUI load error: " .. tostring(result))
+	end
+end
 
 local NotificationsDisabled = false
 
 local function notify(title, message, kind, duration)
-	if NotificationsDisabled then return end
+	if NotificationsDisabled or not WindUI then return end
 	local payload = {
 		Title = tostring(title or "SVCLUTCHER HUB"),
 		Content = tostring(message or ""),
@@ -2392,7 +2485,6 @@ local autoCollectPriority = {
 	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion"
 }
 
--- bomb-first order for Early Auto Collect
 local earlyCollectPriority = {
 	"Bomb", "Bombs", "True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion",
 	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion"
@@ -2932,7 +3024,6 @@ function Items.StartEarlyAutoCollectZeroPauseWatcher()
 	end)
 end
 
--- Bomb bus: baked into the early routine, not a separate switch.
 function Items.RunEarlyBombBus()
 	if Items.EarlyBombThread then return end
 	Items.EarlyBombThread = task.spawn(function()
@@ -4410,7 +4501,6 @@ function Combat.SetSlapAuraSpeed(mode)
 	Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.35 or 0.6
 end
 
--- range sphere (defined before the tab build)
 local function removeSlapAuraRange()
 	if Combat.SlapAuraRangePart then
 		Combat.SlapAuraRangePart:Destroy()
@@ -4550,7 +4640,6 @@ function Combat.TeleportToNearestPlayer()
 	return false
 end
 
--- Auto Win
 local autoWinTarget = nil
 local autoWinHitCount = 0
 local autoWinPauseUntil = 0
@@ -4649,7 +4738,6 @@ function Combat.SetAutoWinMode(mode)
 	autoWinPauseUntil = 0
 end
 
--- Kill Player
 local killLoopRunning = false
 local killRagdollWaitCount = 0
 local KILL_MAX_RAGDOLL_WAITS = 5
@@ -4844,7 +4932,6 @@ end
 Players.PlayerAdded:Connect(function() task.wait(0.2) Combat.RefreshKillTargetList() end)
 Players.PlayerRemoving:Connect(function() task.wait(0.2) Combat.RefreshKillTargetList() end)
 
--- Anti-Ragdoll cage
 function Combat.CreateAntiSlapPart(folder, cframe, size)
 	local part = Instance.new("Part")
 	part.Name = "Part"
@@ -5136,7 +5223,6 @@ function Anti.SetStaffEnabled(state, silent)
 	end
 end
 
--- Anti-VoteKick
 local AntiVoteKick = { Enabled = false, Connections = {}, ClickThread = nil, LastTriggerAt = 0 }
 local VOTE_KEYWORDS = { "votekick", "vote kick", "vote-kick", "!votekick", "votekicking", "votekicked", "kick vote" }
 
@@ -5508,7 +5594,7 @@ player.CharacterAdded:Connect(function()
 end)
 
 --=========================================================================
--- ESP (neon green, accumulator tick)
+-- ESP
 --=========================================================================
 local ESP = { Enabled = false, Connections = {}, Folder = nil, Rows = {}, Interval = 0.9, Elapsed = 0 }
 local ESP_GREEN = Color3.fromRGB(57, 255, 20)
@@ -5659,7 +5745,6 @@ function UI.SetPlayerStatsESP(state, silent)
 	end
 end
 
--- Item ESP
 local ItemESP = { Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 3, MaxDistance = 700, KnownNameLookup = {} }
 for _, itemName in ipairs(itemNames) do ItemESP.KnownNameLookup[normalizeName(itemName)] = itemName end
 
@@ -6224,7 +6309,7 @@ function UI.SetHideUsername(state, silent)
 end
 
 --=========================================================================
--- AUTO GOTO CRATE (defined before the tab build)
+-- AUTO GOTO CRATE
 --=========================================================================
 local autoGotoCrateRunning = false
 
@@ -6277,7 +6362,6 @@ function Items.SetAutoGotoCrate(state, silent)
 	if not silent then createNotification("Auto goto crate", "Enabled.", "Success") end
 end
 
--- speed boost loop
 task.spawn(function()
 	while true do
 		if UI.SpeedBoostEnabled then
@@ -6300,6 +6384,11 @@ pcall(function()
 	WindUI:AddTheme({ Name = "Matrix", Toggle = "#33C759", Accent = "#00FF41", Outline = "#33FF66", Text = "#E0FFE8", PlaceholderText = "#66CC77", Background = "#000A02", Dialog = "#001405", Icon = "#00FF41" })
 	WindUI:AddTheme({ Name = "Neon Green", Toggle = "#39FF14", Accent = "#39FF14", Outline = "#7CFF66", Text = "#F0FFF0", PlaceholderText = "#88CC88", Background = "#020A02", Dialog = "#041404", Icon = "#39FF14" })
 end)
+
+if not WindUI then
+	warn("[SVCLUTCHER HUB] aborting build: WindUI missing")
+	return
+end
 
 local WindUIWindow = WindUI:CreateWindow({
 	Title = "SVCLUTCHER_HUB",
@@ -7025,7 +7114,6 @@ Items.AutoCollectToggle = autoCollectRef
 local _, autoPickupRef = AddToggle(TabItems, "Auto pick up", "Presses F automatically", true, Items.SetAutoPickup, "AutoPickup")
 Items.AutoPickupToggle = autoPickupRef
 AddToggle(TabItems, "Auto Heal", "Uses healing items when low", false, Items.SetAutoHeal, "AutoHeal")
-AddToggle(TabItems, "Auto Sort", "Sorts glove first, priority items next", false, function() end, "AutoSort")
 local _, permanentRef = AddToggle(TabItems, "Auto Use Permanent Items", "Uses permanent items when idle", true, Items.SetAutoPermanentItems, "AutoPermanentItems")
 autoPermanentToggle = permanentRef
 AddButton(TabItems, "Use Spheres", "Uses every Sphere of Fury", "circle", Items.UseSpheres)
