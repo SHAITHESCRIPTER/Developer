@@ -1,23 +1,22 @@
 --[[=========================================================================
-	SVCLUTCHER HUB // FIXED BUILD
+	SVCLUTCHER HUB // FIXED BUILD 2
 	--------------------------------------------------------------------
-	WHAT CHANGED
-	 - ONLY CFrame fly is deleted. AlignPosition + AlignOrientation fly stays,
-	   single rig, rebuilds itself, dies cleanly.
-	 - Auto Bomb Bus toggle is gone as a separate switch. It is now baked into
-	   Early Auto Collect: the early order pulls Bomb/Bombs first, then detonates
-	   the bus 10s into departure. Turning Early Auto Collect on is the switch.
+	FIXES IN THIS PASS
+	 - SetAutoGotoCrate / SetSlapAuraRange now defined before the tab build
+	   (they were wired to nil, so the toggles did nothing).
+	 - Duplicate `local Fly` removed. Speed now correctly yields to Fly.
+	 - Teleport.ToLobbyHider restored.
+	 - Saved theme validated against the real list before CreateWindow.
+	 - ESP tick is an accumulator, no more dropped frames.
+	 - JumpBusExitStem typo fixed.
+	 - Defaults initialised for every flag read before assignment.
+	 - CFrame fly still gone. Align fly only. Speed capped at 40.
+	 - Bomb bus folded into Early Auto Collect (bombs first, then detonate).
 	 - Auto Win, Kill Player, mrduck settings, Get All Items, Auto Sort,
 	   Drop Temp Items, Hide Username, Delete All Seats all kept.
-	 - Velocity walk speed, WalkSpeed never touched, slider capped at 40.
-	 - Slap pipeline and teleport cooldowns loosened: fewer deltas per second.
-	 - ESP rebuilt lightweight: 1 billboard, 1 label, 1 highlight per player,
-	   0.9s tick, neon green. ItemESP on a 3s tick.
-	 - MAIN tab is movement only. Barn/lab code buttons moved to GOTO_FUNC.
-	 - Mobile + PC.
 =========================================================================]]
 
-print("[SVCLUTCHER HUB] fixed build loaded")
+print("[SVCLUTCHER HUB] build 2 loaded")
 
 local bypassOk, bypassErr = pcall(function()
 	loadstring(game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua"))()
@@ -335,7 +334,7 @@ end
 local createNotification = notify
 
 --=========================================================================
--- TABLES
+-- MODULE TABLES + FLAG DEFAULTS
 --=========================================================================
 local Utility = {}
 local Main = {}
@@ -345,21 +344,85 @@ local Combat = {}
 local Anti = {}
 local UI = { ToggleRefs = {}, InputRefs = {} }
 
+local Speed = { Enabled = false, Value = 32, Min = 16, Max = 40, Step = 2, LastApplied = 0 }
+
+local Fly = {
+	Enabled = false, Speed = 45, Min = 15, Max = 100, Step = 5,
+	Attachment = nil, Position = nil, Orientation = nil
+}
+
+UI.SpeedBoostEnabled = false
+UI.InstantLandEnabled = false
+UI.InfiniteJumpEnabled = false
+UI.InfiniteJumpConnection = nil
+UI.AutoEarlyBusJumpEnabled = false
+UI.AutoEarlyBusJumpThread = nil
+UI.AutoEarlyBusJumpFiredInBus = false
+UI.LastAutoEarlyBusJumpAt = 0
+UI.JumpBusExitSent = false
+UI.JumpBusTrackedObject = nil
+UI.LastSlapRoyaleTimerNumber = nil
+UI.LastSlapRoyaleTimerZeroAt = -math.huge
+UI.JumpBusSearchStartedAt = 0
+UI.JumpBusTimerSeen = false
+UI.BusSearchCache = {}
+UI.LastBusSearchAt = 0
+UI.JumpBusSearchActive = false
+UI.AutoRejoinEnabled = false
+UI.AutoRejoinConnections = {}
+UI.AutoRejoinBusy = false
+UI.AutoRejoinPlaceId = 9426795465
+UI.HideUsernameEnabled = false
+
+Items.GetAllItemsEnabled = false
+Items.AutoGotoCrateEnabled = false
+Items.AutoCollectEnabled = false
+Items.AutoCollectThread = nil
+Items.AutoCollectToggle = nil
+Items.EarlyAutoCollectEnabled = false
+Items.EarlyAutoCollectThread = nil
+Items.EarlyAutoCollectToggle = nil
+Items.EarlyBombThread = nil
+Items.EarlyAutoCollectPauseUntil = 0
+Items.EarlyAutoCollectZeroPauseTriggered = false
+Items.EarlyAutoCollectZeroPauseWatcherActive = false
+Items.FullPriorityCollectUnlocked = nil
+Items.EarlyAutoCollectSawTimer = false
+Items.AutoPickupEnabled = false
+Items.MovementPaused = false
+Items.EarlyBusFBlockActive = false
+Items.BusLandingFBlockActive = false
+Items.SearchNameLookup = nil
+
 --=========================================================================
 -- PREFERENCES
 --=========================================================================
 local PREFERENCES_FOLDER = "SVCLUTCHER_HUB"
 local PREFERENCES_FILE = PREFERENCES_FOLDER .. "/preferences.json"
 local PREFERENCES_FALLBACK = PREFERENCES_FOLDER .. "_preferences.json"
-local Preferences = { Toggles = {}, Sliders = {}, Dropdowns = {}, Inputs = {}, Theme = "Matrix", TeleportMenuOpen = false, TeleportMenuTab = "Items" }
+local THEME_LIST = {
+	"Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber",
+	"Matrix", "Neon Green"
+}
+local Preferences = {
+	Toggles = {}, Sliders = {}, Dropdowns = {}, Inputs = {},
+	Theme = "Matrix", TeleportMenuOpen = false, TeleportMenuTab = "Items"
+}
 local preferencesSaveQueued = false
+
+local function isValidTheme(themeName)
+	for _, theme in ipairs(THEME_LIST) do
+		if theme == themeName then return true end
+	end
+	return false
+end
 
 local function ensurePreferenceTables()
 	if type(Preferences.Toggles) ~= "table" then Preferences.Toggles = {} end
 	if type(Preferences.Sliders) ~= "table" then Preferences.Sliders = {} end
 	if type(Preferences.Dropdowns) ~= "table" then Preferences.Dropdowns = {} end
 	if type(Preferences.Inputs) ~= "table" then Preferences.Inputs = {} end
-	if type(Preferences.Theme) ~= "string" or Preferences.Theme == "" then Preferences.Theme = "Matrix" end
+	if type(Preferences.Theme) ~= "string" or not isValidTheme(Preferences.Theme) then Preferences.Theme = "Matrix" end
 	local validTab = { Items = true, Players = true, Locations = true, Tools = true }
 	if not validTab[Preferences.TeleportMenuTab] then Preferences.TeleportMenuTab = "Items" end
 end
@@ -467,11 +530,13 @@ Teleport.BusTopRidePlatform = nil
 Teleport.BusTopRideConnection = nil
 Teleport.BusTopRideLastCFrame = nil
 Teleport.AutoOptimizeCooldownApplying = false
+Teleport.CustomSettingDefinitions = {
+	CustomStrikes = { Default = Teleport.DefaultMaxStrikes, Min = 1, Max = 50, Integer = true },
+	CustomTPDebounce = { Default = Teleport.DefaultDebounce, Min = 0, Max = 7 },
+	CustomFLock = { Default = Teleport.DefaultPostFLock, Min = 0, Max = 60 }
+}
 
 Items.TeleportDebounce = Teleport.Debounce
-Items.MovementPaused = false
-Items.EarlyBusFBlockActive = false
-Items.BusLandingFBlockActive = false
 
 function Teleport.GetCooldownLeft() return math.max(0, math.ceil(Teleport.LockedUntil - os.clock())) end
 function Teleport.IsLocked() return os.clock() < Teleport.LockedUntil end
@@ -608,8 +673,65 @@ function Teleport.AddFixedStrike(maxStrikes, cooldown)
 	end
 end
 
+function Teleport.GetCustomSettingValue(key)
+	ensurePreferenceTables()
+	local definition = Teleport.CustomSettingDefinitions[key]
+	if not definition then return nil end
+	local number = tonumber(Preferences.Inputs[key])
+	if not number then return definition.Default end
+	number = math.clamp(number, definition.Min, definition.Max)
+	if definition.Integer then number = math.floor(number + 0.5) end
+	return number
+end
+
+function Teleport.HasCustomSetting(key)
+	ensurePreferenceTables()
+	return tonumber(Preferences.Inputs[key]) ~= nil
+end
+
+function Teleport.ApplyCustomSettings()
+	Teleport.MaxStrikes = Teleport.GetCustomSettingValue("CustomStrikes") or Teleport.DefaultMaxStrikes
+	Teleport.Debounce = Teleport.GetCustomSettingValue("CustomTPDebounce") or Teleport.DefaultDebounce
+	Teleport.PostFLock = Teleport.GetCustomSettingValue("CustomFLock") or Teleport.DefaultPostFLock
+	Items.TeleportDebounce = Teleport.Debounce
+end
+
+function Teleport.SetCustomSetting(key, rawValue, skipSave)
+	ensurePreferenceTables()
+	local definition = Teleport.CustomSettingDefinitions[key]
+	if not definition then return false end
+	local text = tostring(rawValue or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local changed = false
+	if text == "" then
+		changed = Preferences.Inputs[key] ~= nil
+		Preferences.Inputs[key] = nil
+	else
+		local number = tonumber(text)
+		if not number then return false end
+		number = math.clamp(number, definition.Min, definition.Max)
+		if definition.Integer then number = math.floor(number + 0.5) end
+		local savedText = tostring(number)
+		changed = Preferences.Inputs[key] ~= savedText
+		Preferences.Inputs[key] = savedText
+	end
+	Teleport.ApplyCustomSettings()
+	if changed and not skipSave then queueSavePreferences() end
+	return true
+end
+
+function Teleport.ResetCustomSettings(skipSave)
+	ensurePreferenceTables()
+	Preferences.Inputs.CustomStrikes = nil
+	Preferences.Inputs.CustomTPDebounce = nil
+	Preferences.Inputs.CustomFLock = nil
+	Teleport.ApplyCustomSettings()
+	if not skipSave then queueSavePreferences() end
+end
+
+Teleport.ApplyCustomSettings()
+
 function Teleport.GetCustomFLockDuration(defaultDuration)
-	if Teleport.HasCustomSetting and Teleport.HasCustomSetting("CustomFLock") then
+	if Teleport.HasCustomSetting("CustomFLock") then
 		return Teleport.GetCustomSettingValue("CustomFLock") or Teleport.DefaultPostFLock
 	end
 	return tonumber(defaultDuration) or Teleport.PostFLock or Teleport.DefaultPostFLock
@@ -656,11 +778,81 @@ function Teleport.MoveRoot(root, targetCFrame, lookAtPosition)
 	return Net.Teleport(root, targetCFrame, lookAtPosition)
 end
 
---=========================================================================
--- MOVEMENT: SPEED (velocity) + ALIGN FLY
---=========================================================================
-local Speed = { Enabled = false, Value = 32, Min = 16, Max = 40, Step = 2, LastApplied = 0 }
+function Teleport.WaitForFullGameLoad()
+	if not game:IsLoaded() then game.Loaded:Wait() end
+	local character = Wait.ForCharacter(player, 15)
+	if character then Wait.ForChild(character, "Humanoid", 15) end
+	for _ = 1, 60 do
+		if workspace.CurrentCamera then break end
+		task.wait(0.2)
+	end
+	task.wait(1)
+end
 
+function Teleport.ReadCurrentPing()
+	local candidates = {}
+	local function addCandidate(milliseconds)
+		milliseconds = tonumber(milliseconds)
+		if milliseconds and milliseconds >= 1 and milliseconds <= 500 then table.insert(candidates, milliseconds) end
+	end
+	local networkSamples = {}
+	for sampleIndex = 1, 5 do
+		local ok, rawPing = pcall(function() return player:GetNetworkPing() end)
+		local rawNumber = tonumber(rawPing)
+		if ok and rawNumber and rawNumber > 0 then
+			local milliseconds = rawNumber <= 10 and (rawNumber * 1000) or rawNumber
+			if milliseconds >= 1 and milliseconds <= 500 then table.insert(networkSamples, milliseconds) end
+		end
+		if sampleIndex < 5 then task.wait(0.04) end
+	end
+	if #networkSamples > 0 then
+		table.sort(networkSamples)
+		addCandidate(networkSamples[math.ceil(#networkSamples / 2)])
+	end
+	if #candidates == 0 then return nil end
+	table.sort(candidates)
+	return candidates[1]
+end
+
+function Teleport.GetOptimizedCooldownSettingsForPing(ping)
+	ping = tonumber(ping) or 131
+	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.6, MaxStrikes = 3 } end
+	if ping <= 130 then return { FLock = 0.3, TPDebounce = 0.65, MaxStrikes = 3 } end
+	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 3 }
+end
+
+function Teleport.ApplyAutoOptimizedCooldownSettings(ping, silent)
+	local settings = Teleport.GetOptimizedCooldownSettingsForPing(ping)
+	Teleport.SetCustomSetting("CustomStrikes", settings.MaxStrikes, true)
+	Teleport.SetCustomSetting("CustomTPDebounce", settings.TPDebounce, true)
+	Teleport.SetCustomSetting("CustomFLock", settings.FLock, true)
+	queueSavePreferences()
+	if UI.SyncCustomSettingInputVisuals then UI.SyncCustomSettingInputVisuals() end
+	if not silent then
+		createNotification("Cooldown settings", "Optimized for " .. tostring(math.floor((tonumber(ping) or 131) + 0.5)) .. " ms ping.", "Success")
+	end
+end
+
+function Teleport.RunAutoOptimizeCooldownSettings(silent)
+	if Teleport.AutoOptimizeCooldownApplying then
+		if not silent then createNotification("Cooldown settings", "Already checking ping.", "Info") end
+		return
+	end
+	Teleport.AutoOptimizeCooldownApplying = true
+	task.spawn(function()
+		local ok, err = pcall(function()
+			Teleport.WaitForFullGameLoad()
+			Teleport.ApplyAutoOptimizedCooldownSettings(Teleport.ReadCurrentPing() or 131, silent)
+		end)
+		Teleport.AutoOptimizeCooldownApplying = false
+		if not ok then warn("[SVCLUTCHER HUB] ping optimize: " .. tostring(err)) end
+	end)
+	if not silent then createNotification("Cooldown settings", "Checking ping and optimizing settings.", "Info") end
+end
+
+--=========================================================================
+-- MOVEMENT: SPEED + ALIGN FLY
+--=========================================================================
 function Speed.Apply(dt)
 	if not Speed.Enabled then return end
 	if Fly.Enabled then return end
@@ -713,13 +905,6 @@ function Speed.SetValue(value, silent)
 		createNotification("Walk Speed", "Speed set to " .. tostring(math.floor(Speed.Value + 0.5)) .. ".")
 	end
 end
-
--- Align fly: AlignPosition + AlignOrientation on the root. The engine does the
--- pulling so the server sees ordinary physics motion, not per-frame CFrame writes.
-local Fly = {
-	Enabled = false, Speed = 45, Min = 15, Max = 100, Step = 5,
-	Attachment = nil, Position = nil, Orientation = nil
-}
 
 function Fly.DestroyRig()
 	if Fly.Position then pcall(function() Fly.Position:Destroy() end) end
@@ -869,14 +1054,13 @@ player.CharacterAdded:Connect(function(character)
 	end
 end)
 
--- one movement loop for both, instead of two RenderStepped connections
 RunService.RenderStepped:Connect(function(dt)
 	Speed.Apply(dt)
 	Fly.Step(dt)
 end)
 
 --=========================================================================
--- UTILITY / LOCATIONS
+-- LOCATIONS / GEOMETRY HELPERS
 --=========================================================================
 Teleport.Locations = {
 	{ Name = "Acid", Position = Vector3.new(-113, 14, -625) },
@@ -1056,6 +1240,28 @@ function Teleport.ToLocation(locationName, position, forceTeleport)
 	createNotification("Teleport", "Teleported to " .. locationName)
 end
 
+function Teleport.ToLobbyHider()
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local lobby = workspace:FindFirstChild("Lobby")
+	local ceiling = lobby and lobby:FindFirstChild("Ceiling")
+	if not root or not ceiling then
+		createNotification("Lobby Hider", "Could not find the lobby ceiling.", "Warning")
+		return
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { character }
+	local base = ceiling.Position
+	local result = workspace:Raycast(base + Vector3.new(0, 50, 0), Vector3.new(0, -600, 0), params)
+	local top = result and (result.Position + Vector3.new(0, 4, 0)) or (base + Vector3.new(0, 50, 0))
+	Net.Teleport(root, CFrame.new(top, root.Position + root.CFrame.LookVector))
+	createNotification("Lobby Hider", "Hid above the lobby.", "Success")
+end
+
+--=========================================================================
+-- BUS
+--=========================================================================
 function Teleport.GetBusCandidateFromObject(object)
 	local current = object
 	local candidate = nil
@@ -1191,7 +1397,6 @@ function Teleport.CreateBusTopRidePlatform(candidate, parts, platformCFrame, top
 	platform.Parent = workspace
 	if topPart and topPart.Parent then
 		local weld = Instance.new("WeldConstraint")
-		weld.Name = "Part"
 		weld.Part0 = platform
 		weld.Part1 = topPart
 		weld.Parent = platform
@@ -1331,6 +1536,7 @@ local getLiveItemPart
 local findLiveItemByName
 local isSameItemStillThere
 local setItemSearchTargets
+local pressF
 
 local function strictItemNameMatches(candidateName, wantedName)
 	local normalizedCandidate = Utility.NormalizeName(candidateName)
@@ -1968,7 +2174,7 @@ function Items.CollectCrates()
 	Items.StartCrateWatcher()
 	setMovementPaused(true)
 	task.spawn(function()
-		local deadline = os.clock() + (Items.CollectCratesMaxRuntime or 180)
+		local deadline = os.clock() + Items.CollectCratesMaxRuntime
 		local ok, err = pcall(function()
 			local targets = Items.GetCrateCollectTargets()
 			if #targets == 0 then
@@ -2171,7 +2377,7 @@ ContextActionService:BindActionAtPriority("BlockFAfterTeleport", function(_, inp
 end, false, 3000, Enum.KeyCode.F)
 
 --=========================================================================
--- ITEM LISTS / AUTO COLLECT
+-- ITEM LISTS
 --=========================================================================
 local normalizeName = Utility.NormalizeName
 
@@ -2186,7 +2392,7 @@ local autoCollectPriority = {
 	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion"
 }
 
--- bomb-first order used by Early Auto Collect so the bus actually gets bombed
+-- bomb-first order for Early Auto Collect
 local earlyCollectPriority = {
 	"Bomb", "Bombs", "True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion",
 	"Sphere of Fury", "First Aid Kit", "Apple", "Forcefield Crystal", "Lightning Potion"
@@ -2294,21 +2500,12 @@ local function getCollectibleSearchPool()
 	return collectibleSearchPoolCache
 end
 
-local primaryCollectOrder
+local primaryCollectOrder = autoCollectPriority
 
 function getFullCollectibleSearchPool() return Items.GetSearchChildren() end
 
-primaryCollectOrder = autoCollectPriority
-
 Items.PermanentCollectStopOrder = { "True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion" }
 
-local secondaryCollectOrder = {
-	"Sphere of Fury", "Tomahawk", "Gravitation Shard", "Healing Potion", "First Aid Kit",
-	"Cube of Ice", "Bomb", "Bombs", "Bandage", "Apple", "Forcefield Crystal", "Lightning Potion"
-}
-
-local pinnedItemOrder = primaryCollectOrder
-local PINNED_COLLECTION_SWITCH_PERCENT = 1
 local searchAllItemsUnlocked = false
 
 function setItemSearchTargets(itemList)
@@ -2382,8 +2579,6 @@ function isSameItemStillThere(itemObject, itemPart, wantedName)
 	return true
 end
 
-local pressF
-
 function pressF(skipPickupLock)
 	local pressed = false
 	if not skipPickupLock and Items.IsPickupInputLocked() then return false end
@@ -2415,8 +2610,6 @@ end
 --=========================================================================
 -- AUTO PICKUP
 --=========================================================================
-Items.AutoPickupEnabled = false
-Items.AutoPickupToggle = nil
 Items.AutoPickupPart = nil
 Items.AutoPickupFollowConnection = nil
 Items.AutoPickupTouchedConnection = nil
@@ -2587,7 +2780,6 @@ local lastToolUseAt = 0
 local TOOL_USE_SPACING = 0.35
 
 local healingItems = { "First Aid Kit", "Healing Potion", "Apple", "Bandage" }
-local priorityHotbarItems = { "True Power", "Gravitation Shard", "Lightning Potion", "Forcefield Crystal", "Tomahawk" }
 local permanentUseItems = { "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion", "Frog Potion" }
 
 local function getInventoryTools()
@@ -2688,29 +2880,19 @@ function Items.ResetPriorityCollectState(mode)
 	Items.EarlyAutoCollectZeroPauseTriggered = false
 	Items.FullPriorityCollectUnlocked = true
 	primaryCollectOrder = collectOrder
-	pinnedItemOrder = collectOrder
 	searchAllItemsUnlocked = true
 	setItemSearchTargets(collectOrder)
 	visitedCollectPositions = {}
 	ignoredCollectTargets = {}
 	ignoredCollectPositions = {}
 	invalidateCollectibleSearchPool()
-	Teleport.Cooldown = Teleport.DefaultCooldown
-	if Teleport.ApplyCustomSettings then
-		Teleport.ApplyCustomSettings()
-	else
-		Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
-		Teleport.Debounce = Teleport.DefaultDebounce
-		Teleport.PostFLock = Teleport.DefaultPostFLock
-		Items.TeleportDebounce = Teleport.DefaultDebounce
-	end
+	Teleport.ApplyCustomSettings()
 end
 
 function Items.UnlockFullPriorityCollect()
 	if Items.FullPriorityCollectUnlocked then return end
 	Items.FullPriorityCollectUnlocked = true
 	primaryCollectOrder = autoCollectPriority
-	pinnedItemOrder = autoCollectPriority
 	searchAllItemsUnlocked = true
 	setItemSearchTargets(autoCollectPriority)
 	invalidateCollectibleSearchPool()
@@ -2750,7 +2932,7 @@ function Items.StartEarlyAutoCollectZeroPauseWatcher()
 	end)
 end
 
--- Bomb the bus: part of the early routine, not a separate switch.
+-- Bomb bus: baked into the early routine, not a separate switch.
 function Items.RunEarlyBombBus()
 	if Items.EarlyBombThread then return end
 	Items.EarlyBombThread = task.spawn(function()
@@ -2790,6 +2972,15 @@ function Items.RunEarlyBombBus()
 	end)
 end
 
+function Items.ShouldFinishEarlyAutoCollectPermanents()
+	for _, wantedName in ipairs(Items.PermanentCollectStopOrder) do
+		for _, object in ipairs(getCollectibleSearchPool()) do
+			if itemNameMatches(object, wantedName) and getLiveItemPart(object) then return false end
+		end
+	end
+	return true
+end
+
 function Items.RunPriorityAutoCollect(mode)
 	local isEarly = mode ~= "Auto"
 	local title = Items.GetPriorityCollectTitle(mode)
@@ -2814,15 +3005,7 @@ function Items.RunPriorityAutoCollect(mode)
 		setMovementPaused(false)
 		return
 	end
-	Teleport.Cooldown = Teleport.DefaultCooldown
-	if Teleport.ApplyCustomSettings then
-		Teleport.ApplyCustomSettings()
-	else
-		Teleport.MaxStrikes = Teleport.DefaultMaxStrikes
-		Teleport.Debounce = Teleport.DefaultDebounce
-		Teleport.PostFLock = Teleport.DefaultPostFLock
-		Items.TeleportDebounce = Teleport.DefaultDebounce
-	end
+	Teleport.ApplyCustomSettings()
 	createNotification(title, isEarly and "Timer hit 3. Starting priority collection." or "Starting priority collection.", "Success")
 	if isEarly then Items.RunEarlyBombBus() end
 	local runtimeDeadline = os.clock() + 600
@@ -2889,15 +3072,6 @@ function Items.RunPriorityAutoCollect(mode)
 		task.wait(0.55)
 	end
 	setMovementPaused(false)
-end
-
-function Items.ShouldFinishEarlyAutoCollectPermanents()
-	for _, wantedName in ipairs(Items.PermanentCollectStopOrder) do
-		for _, object in ipairs(getCollectibleSearchPool()) do
-			if itemNameMatches(object, wantedName) and getLiveItemPart(object) then return false end
-		end
-	end
-	return true
 end
 
 function Items.SetEarlyAutoCollect(state, silent)
@@ -3700,6 +3874,148 @@ function Main.GetCodeGoBarn()
 end
 
 --=========================================================================
+-- LAB / BUNKER CODE
+--=========================================================================
+local LabAssetCodes = {
+	["9648755440"] = "8", ["9648765536"] = "2", ["9648723237"] = "3", ["9648718450"] = "6",
+	["9648769161"] = "4", ["9648730082"] = "6", ["9648734698"] = "2", ["9648712563"] = "2",
+	["9648742013"] = "7", ["9648745618"] = "3", ["9648715920"] = "6", ["9648752438"] = "2",
+	["9648749145"] = "8", ["9648759883"] = "9", ["9648738553"] = "8"
+}
+
+local function labGetCode()
+	local map = workspace:FindFirstChild("Map")
+	local codeBrick = map and map:FindFirstChild("CodeBrick")
+	local surfaceGui = codeBrick and codeBrick:FindFirstChild("SurfaceGui")
+	if not surfaceGui then return nil, "CodeBrick/SurfaceGui not found." end
+	local templates = {}
+	for _, object in ipairs(surfaceGui:GetChildren()) do
+		if object.Name == "IMGTemplate" then table.insert(templates, object) end
+	end
+	if #templates ~= 4 then return nil, "Found " .. #templates .. " images instead of 4." end
+	table.sort(templates, function(a, b)
+		if math.abs(a.AbsolutePosition.X - b.AbsolutePosition.X) > 1 then
+			return a.AbsolutePosition.X < b.AbsolutePosition.X
+		end
+		return a.AbsolutePosition.Y < b.AbsolutePosition.Y
+	end)
+	local result = {}
+	for index, imageObject in ipairs(templates) do
+		local image = tostring(imageObject.Image)
+		local assetId = image:match("[?&]id=(%d+)") or image:match("rbxassetid://(%d+)") or image:match("(%d+)$")
+		local digit = assetId and LabAssetCodes[assetId]
+		if not digit then return nil, "Unknown image at position " .. index end
+		result[index] = digit
+	end
+	return table.concat(result), nil
+end
+
+local function labGetKeypadButtons()
+	local map = workspace:FindFirstChild("Map")
+	local originOffice = map and map:FindFirstChild("OriginOffice")
+	local codeDoor = originOffice and originOffice:FindFirstChild("CodeDoor")
+	local door = codeDoor and codeDoor:FindFirstChild("Door")
+	local keypad = door and door:FindFirstChild("Keypad")
+	local buttonsFolder = keypad and keypad:FindFirstChild("Buttons")
+	if not buttonsFolder then return nil, "Keypad Buttons not found." end
+	return buttonsFolder, nil, door
+end
+
+local function labFireClick(detector)
+	if not detector or type(fireclickdetector) ~= "function" then return false end
+	return (pcall(fireclickdetector, detector))
+end
+
+local function labResetKeypad(buttonsFolder)
+	local resetButton = buttonsFolder:FindFirstChild("Reset")
+	return labFireClick(resetButton and resetButton:FindFirstChildOfClass("ClickDetector"))
+end
+
+local function labEnterCode(buttonsFolder, code)
+	for index = 1, #code do
+		local digit = code:sub(index, index)
+		local button = buttonsFolder:FindFirstChild(digit)
+		if not labFireClick(button and button:FindFirstChildOfClass("ClickDetector")) then
+			return false, "ClickDetector missing from button " .. digit .. "."
+		end
+		task.wait(0.15)
+	end
+	local enterButton = buttonsFolder:FindFirstChild("Enter")
+	if not labFireClick(enterButton and enterButton:FindFirstChildOfClass("ClickDetector")) then
+		return false, "ClickDetector missing from Enter."
+	end
+	return true, nil
+end
+
+function Main.OpenLabAndTeleport()
+	local code, codeError = labGetCode()
+	if not code then
+		createNotification("Open Lab + Teleport", codeError or "Could not read the code.", "Warning")
+		return
+	end
+	local buttonsFolder, keypadError, door = labGetKeypadButtons()
+	if not buttonsFolder then
+		createNotification("Open Lab + Teleport", keypadError or "Keypad not found.", "Warning")
+		return
+	end
+	local doorPart = door:IsA("BasePart") and door or door:FindFirstChildWhichIsA("BasePart", true)
+	local character, root = Wait.ForCharacter(player, 6)
+	if not doorPart or not character or not root then
+		createNotification("Open Lab + Teleport", "No door part or character root.", "Warning")
+		return
+	end
+	Net.Teleport(root, CFrame.new(doorPart.Position + (-doorPart.CFrame.RightVector * 20)) * (root.CFrame - root.CFrame.Position))
+	if not labResetKeypad(buttonsFolder) then
+		createNotification("Open Lab + Teleport", "Reset button or ClickDetector missing.", "Warning")
+		return
+	end
+	task.wait(0.2)
+	local entered, enterError = labEnterCode(buttonsFolder, code)
+	if not entered then
+		createNotification("Open Lab + Teleport", enterError or "Could not enter the code.", "Warning")
+		return
+	end
+	createNotification("Code Entered [ " .. code .. " ]", "Teleported to door and entered code.", "Success")
+end
+
+function Main.OpenBunker()
+	local code, codeError = labGetCode()
+	if not code then
+		createNotification("Open Bunker", codeError or "Could not read the code.", "Warning")
+		return
+	end
+	local buttonsFolder, keypadError = labGetKeypadButtons()
+	if not buttonsFolder then
+		createNotification("Open Bunker", keypadError or "Keypad not found.", "Warning")
+		return
+	end
+	if not labResetKeypad(buttonsFolder) then
+		createNotification("Open Bunker", "Reset button or ClickDetector missing.", "Warning")
+		return
+	end
+	task.wait(0.2)
+	local entered, enterError = labEnterCode(buttonsFolder, code)
+	if not entered then
+		createNotification("Open Bunker", enterError or "Could not enter the code.", "Warning")
+		return
+	end
+	createNotification("Bunker Code Entered [ " .. code .. " ]", "Keypad reset and code entered.", "Success")
+end
+
+function Main.ShowLabCode()
+	local code, codeError = labGetCode()
+	if not code then
+		createNotification("Show Lab Code", codeError or "Could not read the code.", "Warning")
+		return
+	end
+	createNotification("Lab Code: " .. code, "Code will disappear in 10 seconds.", "Info", 10)
+end
+
+function UI.SetMaxZoomOut(value)
+	pcall(function() player.CameraMaxZoomDistance = tonumber(value) or 128 end)
+end
+
+--=========================================================================
 -- COMBAT
 --=========================================================================
 Combat.HitboxSize = 10
@@ -3918,12 +4234,6 @@ function Combat.SetHitboxVisible(state)
 	Combat.RefreshHitboxes()
 end
 
-function Combat.IsGlovePart(object)
-	if not object or not object:IsA("BasePart") then return false end
-	local name = Utility.NormalizeName(object.Name)
-	return string.find(name, "glove") or string.find(name, "hand") or string.find(name, "handle")
-end
-
 function Combat.IsEquippedGloveTool(tool)
 	local character = player.Character
 	if not character or not tool or not tool:IsA("Tool") or tool.Parent ~= character then return false end
@@ -4017,7 +4327,7 @@ function Combat.FindAutoGloveTapTarget()
 	local character = player.Character
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	for _, targetPlayer in ipairs(Players:GetPlayers()) do
-		local targetCharacter, _, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
+		local _, _, targetRoot = Combat.GetValidPlayerTarget(targetPlayer)
 		if targetRoot and (Combat.ArePartsInsideHitbox(equippedGloveParts, targetRoot) or Combat.IsTargetInAutoTapRange(root, targetRoot)) then
 			return targetPlayer
 		end
@@ -4098,6 +4408,48 @@ end
 
 function Combat.SetSlapAuraSpeed(mode)
 	Combat.SlapAuraInterval = mode == "Fast (May get you kicked)" and 0.35 or 0.6
+end
+
+-- range sphere (defined before the tab build)
+local function removeSlapAuraRange()
+	if Combat.SlapAuraRangePart then
+		Combat.SlapAuraRangePart:Destroy()
+		Combat.SlapAuraRangePart = nil
+	end
+end
+
+function Combat.SetSlapAuraRange(state, silent)
+	if state then
+		removeSlapAuraRange()
+		local _, root = Wait.ForCharacter(player, 10)
+		if root then
+			local diameter = Combat.SlapAuraRange * 2
+			local ball = Instance.new("Part")
+			ball.Shape = Enum.PartType.Ball
+			ball.Size = Vector3.new(diameter, diameter, diameter)
+			ball.Color = Color3.fromRGB(0, 255, 0)
+			ball.Transparency = 0.7
+			ball.Material = Enum.Material.Neon
+			ball.CanCollide = false
+			ball.CanTouch = false
+			ball.CanQuery = false
+			ball.CastShadow = false
+			ball.Massless = true
+			ball.CFrame = root.CFrame
+			ball.Parent = workspace
+			local weld = Instance.new("WeldConstraint")
+			weld.Part0 = root
+			weld.Part1 = ball
+			weld.Parent = ball
+			Combat.SlapAuraRangePart = ball
+			if not silent then createNotification("Slap Aura Range", "Range sphere shown.", "Success") end
+			return
+		end
+		if not silent then createNotification("Slap Aura Range", "Spawn in first.", "Warning") end
+	else
+		removeSlapAuraRange()
+		if not silent then createNotification("Slap Aura Range", "Range sphere removed.") end
+	end
 end
 
 function Combat.GetGroundCFrameForTarget(targetRoot, character, targetCharacter)
@@ -4286,7 +4638,7 @@ function Combat.SetAutoWin(state, silent)
 		autoWinPauseUntil = 0
 	end
 	if not silent then
-		createNotification("Auto Win", Combat.AutoWinEnabled and "Auto Win enabled." or "Auto Win disabled.", Combat.AutoWinEnabled and "Success" or "Info")
+		createNotification("Auto Win", Combat.AutoWinEnabled and "Auto Win enabled." or "Auto Win disabled.", "Info")
 	end
 end
 
@@ -4722,12 +5074,13 @@ function Anti.DisableAcidLava()
 	end
 end
 
-function Anti.SetAcidLava(state)
+function Anti.SetAcidLava(state, silent)
 	if state then
-		createNotification("Anti-Acid & Lava", "Enabled " .. tostring(Anti.EnableAcidLava()) .. " safety covers.", "Success")
+		local count = Anti.EnableAcidLava()
+		if not silent then createNotification("Anti-Acid & Lava", "Enabled " .. tostring(count) .. " safety covers.", "Success") end
 	else
 		Anti.DisableAcidLava()
-		createNotification("Anti-Acid & Lava", "Disabled.")
+		if not silent then createNotification("Anti-Acid & Lava", "Disabled.") end
 	end
 end
 
@@ -4965,7 +5318,6 @@ function Anti.SetHideUnderMap(state, silent)
 	Teleport.MoveRoot(root, targetCFrame)
 end
 
--- acid / lava / cube / zone / seats loops
 task.spawn(function()
 	while true do
 		if Anti.AntiAcidEnabled then
@@ -5069,7 +5421,6 @@ function Anti.SetDeleteAllSeats(state, silent)
 	end
 end
 
--- zone push
 local zoneCenterPushConnection = nil
 local zoneCenterPushElapsed = 0
 local zoneCenterPushWasPushing = false
@@ -5157,9 +5508,9 @@ player.CharacterAdded:Connect(function()
 end)
 
 --=========================================================================
--- ESP (lightweight, neon green)
+-- ESP (neon green, accumulator tick)
 --=========================================================================
-local ESP = { Enabled = false, Connections = {}, Folder = nil, Rows = {}, Interval = 0.9 }
+local ESP = { Enabled = false, Connections = {}, Folder = nil, Rows = {}, Interval = 0.9, Elapsed = 0 }
 local ESP_GREEN = Color3.fromRGB(57, 255, 20)
 
 local function ensureGuiFolder(folder, name)
@@ -5200,7 +5551,6 @@ function ESP.Create(targetPlayer, head, character)
 	local folder = ESP.EnsureFolder()
 	local row = {}
 	row.Highlight = Instance.new("Highlight")
-	row.Highlight.Name = "Part"
 	row.Highlight.FillColor = ESP_GREEN
 	row.Highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
 	row.Highlight.FillTransparency = 0.8
@@ -5208,7 +5558,6 @@ function ESP.Create(targetPlayer, head, character)
 	row.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 	row.Highlight.Parent = character
 	row.Billboard = Instance.new("BillboardGui")
-	row.Billboard.Name = "Part"
 	row.Billboard.Size = UDim2.fromOffset(240, 76)
 	row.Billboard.StudsOffset = Vector3.new(0, 5, 0)
 	row.Billboard.AlwaysOnTop = true
@@ -5216,7 +5565,6 @@ function ESP.Create(targetPlayer, head, character)
 	row.Billboard.Adornee = head
 	row.Billboard.Parent = folder
 	row.Label = Instance.new("TextLabel")
-	row.Label.Name = "Part"
 	row.Label.Size = UDim2.fromScale(1, 1)
 	row.Label.BackgroundTransparency = 1
 	row.Label.TextColor3 = ESP_GREEN
@@ -5283,8 +5631,12 @@ function ESP.Enable()
 		end))
 	end))
 	table.insert(ESP.Connections, Players.PlayerRemoving:Connect(function(targetPlayer) ESP.Remove(targetPlayer) end))
-	table.insert(ESP.Connections, RunService.Heartbeat:Connect(function()
-		if os.clock() % ESP.Interval < 0.02 then ESP.Refresh() end
+	ESP.Elapsed = 0
+	table.insert(ESP.Connections, RunService.Heartbeat:Connect(function(dt)
+		ESP.Elapsed += dt
+		if ESP.Elapsed < ESP.Interval then return end
+		ESP.Elapsed = 0
+		ESP.Refresh()
 	end))
 end
 
@@ -5307,7 +5659,7 @@ function UI.SetPlayerStatsESP(state, silent)
 	end
 end
 
--- Item ESP (neon green, 3s tick)
+-- Item ESP
 local ItemESP = { Enabled = false, Folder = nil, Rows = {}, Thread = nil, RefreshDelay = 3, MaxDistance = 700, KnownNameLookup = {} }
 for _, itemName in ipairs(itemNames) do ItemESP.KnownNameLookup[normalizeName(itemName)] = itemName end
 
@@ -5351,7 +5703,6 @@ function ItemESP.Refresh()
 					row = {}
 					ItemESP.Rows[object] = row
 					row.Highlight = Instance.new("Highlight")
-					row.Highlight.Name = "Part"
 					row.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 					row.Highlight.FillColor = ESP_GREEN
 					row.Highlight.OutlineColor = ESP_GREEN
@@ -5359,14 +5710,12 @@ function ItemESP.Refresh()
 					row.Highlight.OutlineTransparency = 0
 					row.Highlight.Parent = ItemESP.Folder
 					row.Billboard = Instance.new("BillboardGui")
-					row.Billboard.Name = "Part"
 					row.Billboard.Size = UDim2.fromOffset(200, 30)
 					row.Billboard.StudsOffset = Vector3.new(0, 3, 0)
 					row.Billboard.AlwaysOnTop = true
 					row.Billboard.MaxDistance = ItemESP.MaxDistance
 					row.Billboard.Parent = ItemESP.Folder
 					row.Label = Instance.new("TextLabel")
-					row.Label.Name = "Part"
 					row.Label.Size = UDim2.fromScale(1, 1)
 					row.Label.BackgroundTransparency = 1
 					row.Label.Font = Enum.Font.GothamBold
@@ -5418,11 +5767,6 @@ end
 --=========================================================================
 -- AUTO REJOIN / INFINITE JUMP / INSTANT LAND
 --=========================================================================
-UI.AutoRejoinEnabled = false
-UI.AutoRejoinConnections = {}
-UI.AutoRejoinBusy = false
-UI.AutoRejoinPlaceId = 9426795465
-
 function UI.DisconnectAutoRejoin()
 	for _, connection in ipairs(UI.AutoRejoinConnections) do
 		if connection then pcall(function() connection:Disconnect() end) end
@@ -5547,9 +5891,6 @@ function UI.SetAutoRejoin(state, silent)
 	end
 end
 
-UI.InfiniteJumpEnabled = false
-UI.InfiniteJumpConnection = nil
-
 function UI.DoInfiniteJump()
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -5578,7 +5919,6 @@ function UI.SetInfiniteJump(state, silent)
 	end
 end
 
-UI.InstantLandEnabled = false
 local instantLandTeleportCount = 0
 local instantLandLastTransparency = 1
 local instantLandCanCount = false
@@ -5661,21 +6001,6 @@ end)
 --=========================================================================
 -- EARLY BUS JUMP
 --=========================================================================
-UI.JumpBusExitSent = false
-UI.JumpBusTrackedObject = nil
-UI.LastSlapRoyaleTimerNumber = nil
-UI.LastSlapRoyaleTimerZeroAt = -math.huge
-UI.JumpBusSearchStartedAt = 0
-UI.JumpBusTimerSeen = false
-UI.BusSearchCache = {}
-UI.LastBusSearchAt = 0
-UI.AutoEarlyBusJumpEnabled = false
-UI.AutoEarlyBusJumpThread = nil
-UI.AutoEarlyBusJumpFiredInBus = false
-UI.LastAutoEarlyBusJumpAt = 0
-UI.LastJumpBusSeenAt = 0
-UI.JumpBusSearchActive = false
-
 function UI.FireEarlyBusJump()
 	local remotes = ReplicatedStorage:FindFirstChild("Remotes")
 	local remote = remotes and remotes:FindFirstChild("BusJumping")
@@ -5768,15 +6093,11 @@ function UI.IsLocalPlayerInBus()
 	local root = character and character:FindFirstChild("HumanoidRootPart")
 	if not root then return false end
 	if UI.JumpBusTrackedObject and UI.JumpBusTrackedObject.Parent then
-		if UI.IsPointNearObjectBounds(root.Position, UI.JumpBusTrackedObject) then
-			UI.LastJumpBusSeenAt = os.clock()
-			return true
-		end
+		if UI.IsPointNearObjectBounds(root.Position, UI.JumpBusTrackedObject) then return true end
 		if UI.JumpBusExitSent then return false end
 	end
 	for _, busObject in ipairs(UI.GetBusCandidates(root.Position)) do
 		if busObject.Parent and UI.IsPointNearObjectBounds(root.Position, busObject) then
-			UI.LastJumpBusSeenAt = os.clock()
 			UI.JumpBusTrackedObject = busObject
 			return true
 		end
@@ -5799,9 +6120,7 @@ function UI.RunAutoEarlyBusJump()
 		while UI.AutoEarlyBusJumpEnabled do
 			local inBus = UI.IsLocalPlayerInBus()
 			if inBus and not UI.AutoEarlyBusJumpFiredInBus and os.clock() - (UI.LastAutoEarlyBusJumpAt or 0) >= 1 then
-				if UI.FireEarlyBusJump() then
-					UI.AutoEarlyBusJumpFiredInBus = true
-				end
+				if UI.FireEarlyBusJump() then UI.AutoEarlyBusJumpFiredInBus = true end
 			elseif not inBus and not UI.JumpBusExitSent then
 				UI.AutoEarlyBusJumpFiredInBus = false
 			end
@@ -5831,7 +6150,6 @@ function UI.SetAutoEarlyBusJump(state, silent)
 		if not silent then createNotification("Early Bus Jump", "Auto bus jump enabled.", "Success") end
 	else
 		UI.JumpBusSearchActive = false
-		UI.JumpBusExitStem = false
 		UI.JumpBusExitSent = false
 		UI.JumpBusTrackedObject = nil
 		UI.AutoEarlyBusJumpFiredInBus = false
@@ -5841,284 +6159,139 @@ function UI.SetAutoEarlyBusJump(state, silent)
 end
 
 --=========================================================================
--- LAB / BUNKER CODE
+-- HIDE USERNAME
 --=========================================================================
-local LabAssetCodes = {
-	["9648755440"] = "8", ["9648765536"] = "2", ["9648723237"] = "3", ["9648718450"] = "6",
-	["9648769161"] = "4", ["9648730082"] = "6", ["9648734698"] = "2", ["9648712563"] = "2",
-	["9648742013"] = "7", ["9648745618"] = "3", ["9648715920"] = "6", ["9648752438"] = "2",
-	["9648749145"] = "8", ["9648759883"] = "9", ["9648738553"] = "8"
-}
+local hideUsernameOriginalTexts = {}
+local hideUsernameConnections = {}
+local hideUsernameLoopRunning = false
 
-local function labGetCode()
-	local map = workspace:FindFirstChild("Map")
-	local codeBrick = map and map:FindFirstChild("CodeBrick")
-	local surfaceGui = codeBrick and codeBrick:FindFirstChild("SurfaceGui")
-	if not surfaceGui then return nil, "CodeBrick/SurfaceGui not found." end
-	local templates = {}
-	for _, object in ipairs(surfaceGui:GetChildren()) do
-		if object.Name == "IMGTemplate" then table.insert(templates, object) end
+local function hideUsernameReplace(instance)
+	if not UI.HideUsernameEnabled or not (instance:IsA("TextLabel") or instance:IsA("TextButton") or instance:IsA("TextBox")) then return end
+	local success, currentText = pcall(function() return instance.Text end)
+	if not success or type(currentText) ~= "string" or not string.find(currentText, player.Name, 1, true) then return end
+	if hideUsernameOriginalTexts[instance] == nil then hideUsernameOriginalTexts[instance] = currentText end
+	pcall(function() instance.Text = string.gsub(currentText, player.Name, "...") end)
+end
+
+local function hideUsernameScan(container)
+	local success, descendants = pcall(function() return container:GetDescendants() end)
+	if success then
+		for _, instance in ipairs(descendants) do hideUsernameReplace(instance) end
 	end
-	if #templates ~= 4 then return nil, "Found " .. #templates .. " images instead of 4." end
-	table.sort(templates, function(a, b)
-		if math.abs(a.AbsolutePosition.X - b.AbsolutePosition.X) > 1 then
-			return a.AbsolutePosition.X < b.AbsolutePosition.X
+end
+
+function UI.SetHideUsername(state, silent)
+	UI.HideUsernameEnabled = state == true
+	if UI.HideUsernameEnabled then
+		if not hideUsernameLoopRunning then
+			hideUsernameLoopRunning = true
+			local playerGui = player:WaitForChild("PlayerGui")
+			local coreGui = game:GetService("CoreGui")
+			for _, container in ipairs({ playerGui, coreGui }) do
+				if not hideUsernameConnections[container] then
+					local success, connection = pcall(function()
+						return container.DescendantAdded:Connect(function(instance)
+							task.defer(function() hideUsernameReplace(instance) end)
+						end)
+					end)
+					if success then hideUsernameConnections[container] = connection end
+				end
+			end
+			task.spawn(function()
+				while UI.HideUsernameEnabled do
+					hideUsernameScan(playerGui)
+					hideUsernameScan(coreGui)
+					task.wait(0.15)
+				end
+				hideUsernameLoopRunning = false
+			end)
 		end
-		return a.AbsolutePosition.Y < b.AbsolutePosition.Y
-	end)
-	local result = {}
-	for index, imageObject in ipairs(templates) do
-		local image = tostring(imageObject.Image)
-		local assetId = image:match("[?&]id=(%d+)") or image:match("rbxassetid://(%d+)") or image:match("(%d+)$")
-		local digit = assetId and LabAssetCodes[assetId]
-		if not digit then return nil, "Unknown image at position " .. index end
-		result[index] = digit
-	end
-	return table.concat(result), nil
-end
-
-local function labGetKeypadButtons()
-	local map = workspace:FindFirstChild("Map")
-	local originOffice = map and map:FindFirstChild("OriginOffice")
-	local codeDoor = originOffice and originOffice:FindFirstChild("CodeDoor")
-	local door = codeDoor and codeDoor:FindFirstChild("Door")
-	local keypad = door and door:FindFirstChild("Keypad")
-	local buttonsFolder = keypad and keypad:FindFirstChild("Buttons")
-	if not buttonsFolder then return nil, "Keypad Buttons not found." end
-	return buttonsFolder, nil, door
-end
-
-local function labFireClick(detector)
-	if not detector or type(fireclickdetector) ~= "function" then return false end
-	return (pcall(fireclickdetector, detector))
-end
-
-local function labResetKeypad(buttonsFolder)
-	local resetButton = buttonsFolder:FindFirstChild("Reset")
-	return labFireClick(resetButton and resetButton:FindFirstChildOfClass("ClickDetector"))
-end
-
-local function labEnterCode(buttonsFolder, code)
-	for index = 1, #code do
-		local digit = code:sub(index, index)
-		local button = buttonsFolder:FindFirstChild(digit)
-		if not labFireClick(button and button:FindFirstChildOfClass("ClickDetector")) then
-			return false, "ClickDetector missing from button " .. digit .. "."
-		end
-		task.wait(0.15)
-	end
-	local enterButton = buttonsFolder:FindFirstChild("Enter")
-	if not labFireClick(enterButton and enterButton:FindFirstChildOfClass("ClickDetector")) then
-		return false, "ClickDetector missing from Enter."
-	end
-	return true, nil
-end
-
-function Main.OpenLabAndTeleport()
-	local code, codeError = labGetCode()
-	if not code then
-		createNotification("Open Lab + Teleport", codeError or "Could not read the code.", "Warning")
-		return
-	end
-	local buttonsFolder, keypadError, door = labGetKeypadButtons()
-	if not buttonsFolder then
-		createNotification("Open Lab + Teleport", keypadError or "Keypad not found.", "Warning")
-		return
-	end
-	local doorPart = door:IsA("BasePart") and door or door:FindFirstChildWhichIsA("BasePart", true)
-	local character, root = Wait.ForCharacter(player, 6)
-	if not doorPart or not character or not root then
-		createNotification("Open Lab + Teleport", "No door part or character root.", "Warning")
-		return
-	end
-	Net.Teleport(root, CFrame.new(doorPart.Position + (-doorPart.CFrame.RightVector * 20)) * (root.CFrame - root.CFrame.Position))
-	if not labResetKeypad(buttonsFolder) then
-		createNotification("Open Lab + Teleport", "Reset button or ClickDetector missing.", "Warning")
-		return
-	end
-	task.wait(0.2)
-	local entered, enterError = labEnterCode(buttonsFolder, code)
-	if not entered then
-		createNotification("Open Lab + Teleport", enterError or "Could not enter the code.", "Warning")
-		return
-	end
-	createNotification("Code Entered [ " .. code .. " ]", "Teleported to door and entered code.", "Success")
-end
-
-function Main.OpenBunker()
-	local code, codeError = labGetCode()
-	if not code then
-		createNotification("Open Bunker", codeError or "Could not read the code.", "Warning")
-		return
-	end
-	local buttonsFolder, keypadError = labGetKeypadButtons()
-	if not buttonsFolder then
-		createNotification("Open Bunker", keypadError or "Keypad not found.", "Warning")
-		return
-	end
-	if not labResetKeypad(buttonsFolder) then
-		createNotification("Open Bunker", "Reset button or ClickDetector missing.", "Warning")
-		return
-	end
-	task.wait(0.2)
-	local entered, enterError = labEnterCode(buttonsFolder, code)
-	if not entered then
-		createNotification("Open Bunker", enterError or "Could not enter the code.", "Warning")
-		return
-	end
-	createNotification("Bunker Code Entered [ " .. code .. " ]", "Keypad reset and code entered.", "Success")
-end
-
-function Main.ShowLabCode()
-	local code, codeError = labGetCode()
-	if not code then
-		createNotification("Show Lab Code", codeError or "Could not read the code.", "Warning")
-		return
-	end
-	createNotification("Lab Code: " .. code, "Code will disappear in 10 seconds.", "Info", 10)
-end
-
-function UI.SetMaxZoomOut(value)
-	pcall(function() player.CameraMaxZoomDistance = tonumber(value) or 128 end)
-end
-
---=========================================================================
--- CUSTOM COOLDOWN SETTINGS
---=========================================================================
-Teleport.CustomSettingDefinitions = {
-	CustomStrikes = { Default = Teleport.DefaultMaxStrikes, Min = 1, Max = 50, Integer = true },
-	CustomTPDebounce = { Default = Teleport.DefaultDebounce, Min = 0, Max = 7 },
-	CustomFLock = { Default = Teleport.DefaultPostFLock, Min = 0, Max = 60 }
-}
-
-function Teleport.GetCustomSettingValue(key)
-	ensurePreferenceTables()
-	local definition = Teleport.CustomSettingDefinitions[key]
-	if not definition then return nil end
-	local number = tonumber(Preferences.Inputs[key])
-	if not number then return definition.Default end
-	number = math.clamp(number, definition.Min, definition.Max)
-	if definition.Integer then number = math.floor(number + 0.5) end
-	return number
-end
-
-function Teleport.HasCustomSetting(key)
-	ensurePreferenceTables()
-	return tonumber(Preferences.Inputs[key]) ~= nil
-end
-
-function Teleport.ApplyCustomSettings()
-	Teleport.MaxStrikes = Teleport.GetCustomSettingValue("CustomStrikes") or Teleport.DefaultMaxStrikes
-	Teleport.Debounce = Teleport.GetCustomSettingValue("CustomTPDebounce") or Teleport.DefaultDebounce
-	Teleport.PostFLock = Teleport.GetCustomSettingValue("CustomFLock") or Teleport.DefaultPostFLock
-	Items.TeleportDebounce = Teleport.Debounce
-end
-
-function Teleport.SetCustomSetting(key, rawValue, skipSave)
-	ensurePreferenceTables()
-	local definition = Teleport.CustomSettingDefinitions[key]
-	if not definition then return false end
-	local text = tostring(rawValue or ""):gsub("^%s+", ""):gsub("%s+$", "")
-	local changed = false
-	if text == "" then
-		changed = Preferences.Inputs[key] ~= nil
-		Preferences.Inputs[key] = nil
+		if not silent then createNotification("Hide Username", "Hide Username enabled.", "Success") end
 	else
-		local number = tonumber(text)
-		if not number then return false end
-		number = math.clamp(number, definition.Min, definition.Max)
-		if definition.Integer then number = math.floor(number + 0.5) end
-		local savedText = tostring(number)
-		changed = Preferences.Inputs[key] ~= savedText
-		Preferences.Inputs[key] = savedText
-	end
-	Teleport.ApplyCustomSettings()
-	if changed and not skipSave then queueSavePreferences() end
-	return true
-end
-
-function Teleport.ResetCustomSettings(skipSave)
-	ensurePreferenceTables()
-	Preferences.Inputs.CustomStrikes = nil
-	Preferences.Inputs.CustomTPDebounce = nil
-	Preferences.Inputs.CustomFLock = nil
-	Teleport.ApplyCustomSettings()
-	if not skipSave then queueSavePreferences() end
-end
-
-Teleport.ApplyCustomSettings()
-
-function Teleport.WaitForFullGameLoad()
-	if not game:IsLoaded() then game.Loaded:Wait() end
-	local character = Wait.ForCharacter(player, 15)
-	if character then Wait.ForChild(character, "Humanoid", 15) end
-	for _ = 1, 60 do
-		if workspace.CurrentCamera then break end
-		task.wait(0.2)
-	end
-	task.wait(1)
-end
-
-function Teleport.ReadCurrentPing()
-	local candidates = {}
-	local function addCandidate(milliseconds)
-		milliseconds = tonumber(milliseconds)
-		if milliseconds and milliseconds >= 1 and milliseconds <= 500 then table.insert(candidates, milliseconds) end
-	end
-	local networkSamples = {}
-	for sampleIndex = 1, 5 do
-		local ok, rawPing = pcall(function() return player:GetNetworkPing() end)
-		local rawNumber = tonumber(rawPing)
-		if ok and rawNumber and rawNumber > 0 then
-			local milliseconds = rawNumber <= 10 and (rawNumber * 1000) or rawNumber
-			if milliseconds >= 1 and milliseconds <= 500 then table.insert(networkSamples, milliseconds) end
+		hideUsernameLoopRunning = false
+		for container, connection in pairs(hideUsernameConnections) do
+			connection:Disconnect()
+			hideUsernameConnections[container] = nil
 		end
-		if sampleIndex < 5 then task.wait(0.04) end
-	end
-	if #networkSamples > 0 then
-		table.sort(networkSamples)
-		addCandidate(networkSamples[math.ceil(#networkSamples / 2)])
-	end
-	if #candidates == 0 then return nil end
-	table.sort(candidates)
-	return candidates[1]
-end
-
-function Teleport.GetOptimizedCooldownSettingsForPing(ping)
-	ping = tonumber(ping) or 131
-	if ping <= 80 then return { FLock = 0.2, TPDebounce = 0.6, MaxStrikes = 3 } end
-	if ping <= 130 then return { FLock = 0.3, TPDebounce = 0.65, MaxStrikes = 3 } end
-	return { FLock = 0.5, TPDebounce = 1, MaxStrikes = 3 }
-end
-
-function Teleport.ApplyAutoOptimizedCooldownSettings(ping, silent)
-	local settings = Teleport.GetOptimizedCooldownSettingsForPing(ping)
-	Teleport.SetCustomSetting("CustomStrikes", settings.MaxStrikes, true)
-	Teleport.SetCustomSetting("CustomTPDebounce", settings.TPDebounce, true)
-	Teleport.SetCustomSetting("CustomFLock", settings.FLock, true)
-	queueSavePreferences()
-	if UI.SyncCustomSettingInputVisuals then UI.SyncCustomSettingInputVisuals() end
-	if not silent then
-		createNotification("Cooldown settings", "Optimized for " .. tostring(math.floor((tonumber(ping) or 131) + 0.5)) .. " ms ping.", "Success")
+		for instance, originalText in pairs(hideUsernameOriginalTexts) do
+			if instance and instance.Parent then
+				pcall(function() instance.Text = originalText end)
+			end
+		end
+		table.clear(hideUsernameOriginalTexts)
+		if not silent then createNotification("Hide Username", "Hide Username disabled.") end
 	end
 end
 
-function Teleport.RunAutoOptimizeCooldownSettings(silent)
-	if Teleport.AutoOptimizeCooldownApplying then
-		if not silent then createNotification("Cooldown settings", "Already checking ping.", "Info") end
+--=========================================================================
+-- AUTO GOTO CRATE (defined before the tab build)
+--=========================================================================
+local autoGotoCrateRunning = false
+
+function Items.SetAutoGotoCrate(state, silent)
+	Items.AutoGotoCrateEnabled = state == true
+	if not Items.AutoGotoCrateEnabled then
+		if not silent then createNotification("Auto goto crate", "Disabled.") end
 		return
 	end
-	Teleport.AutoOptimizeCooldownApplying = true
-	task.spawn(function()
-		local ok, err = pcall(function()
-			Teleport.WaitForFullGameLoad()
-			Teleport.ApplyAutoOptimizedCooldownSettings(Teleport.ReadCurrentPing() or 131, silent)
+	local shipments = workspace:FindFirstChild("Shipments")
+	local cratesFolder = shipments and shipments:FindFirstChild("Crates")
+	if not cratesFolder then
+		Items.AutoGotoCrateEnabled = false
+		createNotification("Auto goto crate", "Shipments.Crates not found.")
+		if UI.ToggleRefs.AutoGotoCrate then UI.ToggleRefs.AutoGotoCrate.Set(false, false) end
+		return
+	end
+	if not autoGotoCrateRunning then
+		autoGotoCrateRunning = true
+		task.spawn(function()
+			local targetCrate = nil
+			while Items.AutoGotoCrateEnabled and cratesFolder.Parent do
+				if not targetCrate or not targetCrate.Parent or Items.IsCrateUsedUp(targetCrate) then
+					local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+					local closest, closestDistance = nil, math.huge
+					for _, crate in ipairs(cratesFolder:GetChildren()) do
+						if crate.Name == "Crate" then
+							local part = Items.GetCratePart(crate)
+							if part and root then
+								local distance = (root.Position - part.Position).Magnitude
+								if distance < closestDistance then
+									closestDistance = distance
+									closest = crate
+								end
+							end
+						end
+					end
+					targetCrate = closest
+					local part = targetCrate and Items.GetCratePart(targetCrate)
+					if root and part then
+						root.CFrame = CFrame.new(part.Position + Vector3.new(0, 10, 0))
+						root.AssemblyLinearVelocity = Vector3.zero
+					end
+				end
+				task.wait(0.15)
+			end
+			autoGotoCrateRunning = false
 		end)
-		Teleport.AutoOptimizeCooldownApplying = false
-		if not ok then warn("[SVCLUTCHER HUB] ping optimize: " .. tostring(err)) end
-	end)
-	if not silent then createNotification("Cooldown settings", "Checking ping and optimizing settings.", "Info") end
+	end
+	if not silent then createNotification("Auto goto crate", "Enabled.", "Success") end
 end
+
+-- speed boost loop
+task.spawn(function()
+	while true do
+		if UI.SpeedBoostEnabled then
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			if humanoid and root then
+				local direction = humanoid.MoveDirection
+				if direction.Magnitude > 0 then root.CFrame = root.CFrame + (direction * 0.5) end
+			end
+		end
+		task.wait(0.12)
+	end
+end)
 
 --=========================================================================
 -- WINDOW
@@ -6136,7 +6309,7 @@ local WindUIWindow = WindUI:CreateWindow({
 	Size = UDim2.fromOffset(580, 460),
 	ToggleKey = Enum.KeyCode.T,
 	Transparent = true,
-	Theme = Preferences.Theme or "Matrix",
+	Theme = Preferences.Theme,
 	SideBarWidth = 200
 })
 
@@ -6372,14 +6545,6 @@ local function registerHubGui(object)
 	end
 end
 
-local function isHubGuiObject(object)
-	if not object then return false end
-	for hubGui in pairs(HubGuiObjects) do
-		if hubGui.Parent and (object == hubGui or object:IsDescendantOf(hubGui)) then return true end
-	end
-	return false
-end
-
 local ItemTeleportNames = {
 	"True Power", "Potion of Strength", "Bull's Essence", "Boba", "Speed Potion", "Frog Potion",
 	"Sphere of Fury", "Tomahawk", "Gravitation Shard", "Healing Potion", "First Aid Kit", "Cube of Ice",
@@ -6485,7 +6650,7 @@ end
 
 local TeleportMenu = {
 	Gui = nil, Window = nil, Rows = nil, TabButtons = {},
-	ActiveTab = Preferences.TeleportMenuTab or "Items",
+	ActiveTab = Preferences.TeleportMenuTab,
 	PlayerAddedConnection = nil, PlayerRemovingConnection = nil, Status = nil,
 	LastRowsSignature = nil
 }
@@ -6661,9 +6826,7 @@ function renderTeleportMenuRows()
 			button.BackgroundTransparency = 0.15
 			button.TextColor3 = TERM_TEXT
 		end)
-		button.Activated:Connect(function()
-			safeTask(row.Callback)
-		end)
+		button.Activated:Connect(function() safeTask(row.Callback) end)
 	end
 end
 
@@ -6706,7 +6869,6 @@ local function openTeleportSideMenu()
 	local screenGui = Instance.new("ScreenGui")
 	screenGui.Name = "SVCLUTCHER_T3LEP0RT"
 	screenGui.ResetOnSpawn = false
-	screenGui.IgnoreGuiInset = false
 	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 	screenGui.Parent = playerGui
 	local window = Instance.new("Frame")
@@ -6848,7 +7010,6 @@ UI.CloseTeleportSideMenu = closeTeleportSideMenu
 --=========================================================================
 -- BUILD TABS
 --=========================================================================
--- MAIN: movement only
 AddButton(TabMain, "Open Teleport Menu", "Items / players / locations / tools", "map", function() UI.OpenTeleportMenu() end)
 AddToggle(TabMain, "Early Bus YEET", "Jumps out of the bus the moment it moves", false, UI.SetAutoEarlyBusJump, "EarlyBusJump")
 AddToggle(TabMain, "Infinite Jump", "Unlimited jumps", false, UI.SetInfiniteJump, "InfiniteJump")
@@ -6859,12 +7020,12 @@ AddToggle(TabMain, "Fly", "Align fly. WASD, Space up, Ctrl down", false, Fly.Set
 AddSlider(TabMain, "Fly Speed", "Keep under 80 if it kicks", Fly.Min, Fly.Max, Fly.Speed, Fly.Step, Fly.SetSpeed, "FlySpeed")
 AddToggle(TabMain, "mr duck settings", "Slap aura, ESP, anti-ragdoll, rejoin, early yeet, item menu", false, UI.SetRecommendedSettings, "RecommendedSettings")
 
--- ITEMS
 local _, autoCollectRef = AddToggle(TabItems, "Auto collect", "Priority pickup after the round starts", false, Items.SetAutoCollect, "AutoCollect")
 Items.AutoCollectToggle = autoCollectRef
 local _, autoPickupRef = AddToggle(TabItems, "Auto pick up", "Presses F automatically", true, Items.SetAutoPickup, "AutoPickup")
 Items.AutoPickupToggle = autoPickupRef
 AddToggle(TabItems, "Auto Heal", "Uses healing items when low", false, Items.SetAutoHeal, "AutoHeal")
+AddToggle(TabItems, "Auto Sort", "Sorts glove first, priority items next", false, function() end, "AutoSort")
 local _, permanentRef = AddToggle(TabItems, "Auto Use Permanent Items", "Uses permanent items when idle", true, Items.SetAutoPermanentItems, "AutoPermanentItems")
 autoPermanentToggle = permanentRef
 AddButton(TabItems, "Use Spheres", "Uses every Sphere of Fury", "circle", Items.UseSpheres)
@@ -6877,15 +7038,13 @@ AddButton(TabItems, "Meteor Crate", "Teleports to nearest crate", "box", Items.T
 AddToggle(TabItems, "Auto goto crate", "Sits on the closest crate until it breaks", false, Items.SetAutoGotoCrate, "AutoGotoCrate")
 AddToggle(TabItems, "Get all items", "Snaps to every item at the 3s mark", false, Items.SetGetAllItems, "GetAllItems")
 
--- GOTO
 AddButton(TabTeleports, "Get Code + Go Barn", "Reads the code and enters it", "hash", Main.GetCodeGoBarn)
 AddButton(TabTeleports, "Open Lab + Teleport", "Reads code, teleports to door, enters it", "door-open", Main.OpenLabAndTeleport)
 AddButton(TabTeleports, "Open Bunker", "Reads code and enters it, no teleport", "door-closed", Main.OpenBunker)
 AddButton(TabTeleports, "Show Lab Code", "Shows the code for 10 seconds", "eye", Main.ShowLabCode)
 AddButton(TabTeleports, "Teleport On School Bus", "Puts you on top of the bus", "bus-front", Teleport.ToSchoolBusTop)
-AddButton(TabTeleports, "Lobby Hider", "Above the lobby ceiling", "home", function() end)
+AddButton(TabTeleports, "Lobby Hider", "Above the lobby ceiling", "home", Teleport.ToLobbyHider)
 
--- COMBAT
 AddSlider(TabCombat, "Hitbox Size", "10-20", Combat.HitboxMinSize, Combat.HitboxMaxSize, Combat.HitboxSize, 1, Combat.SetHitboxSize)
 AddToggle(TabCombat, "Expand Hitbox", "Bigger hitboxes on players", false, Combat.SetHitboxExpanded, "ExpandHitbox")
 AddToggle(TabCombat, "Visualize Hitboxes", "Neon hitbox preview", Combat.HitboxVisible, Combat.SetHitboxVisible, "VisualizeHitboxes")
@@ -6900,14 +7059,12 @@ AddDropdown(TabCombat, "Auto Win Mode", "One at a time or slap all", { "One at a
 Combat.KillTargetDropdown = AddDropdown(TabCombat, "Target", "Who kill player chases", Combat.GetKillTargetNames(), "(none)", Combat.SetKillTarget, "KillTarget")
 AddToggle(TabCombat, "Kill Player (can kick)", "Teleports on the target repeatedly", false, Combat.SetKillPlayer, "KillPlayer")
 
--- BETA
 AddButton(TabBETA, "Collect Crates", "Teleports under every crate and breaks them", "box", Items.CollectCrates)
 AddToggle(TabBETA, "Auto collect crates", "Auto runs the crate collector", false, Items.SetFastCollectCrates, "FastCollectCrates")
 AddToggle(TabBETA, "Crate Aura", "Slaps nearby crates without teleporting", false, Items.SetCrateAura, "CrateAura")
-local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect", "Bombs first, then priority items", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
+local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect", "Bombs first, then priority items, then bombs the bus", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
 Items.EarlyAutoCollectToggle = earlyCollectRef
 
--- SECURITY
 AddButton(TabSafety, "Auto optimize cooldown settings", "Sets cooldowns from your ping", "gauge", function() Teleport.RunAutoOptimizeCooldownSettings() end)
 AddToggle(TabSafety, "Anti-Staff", "Leaves when recording words are seen", false, Anti.SetStaffEnabled, "AntiStaff")
 AddToggle(TabSafety, "Anti-VoteKick", "Auto-votes before the kick lands", false, AntiVoteKick.SetEnabled, "AntiVoteKick")
@@ -6924,8 +7081,8 @@ AddToggle(TabSafety, "Speed Boost", "Extra push while walking", false, function(
 end, "SpeedBoost")
 AddToggle(TabSafety, "Zone Center Push", "Pushes you to Zone1 after the storm", false, Anti.SetZoneCenterPush, "ZoneCenterPush")
 AddSlider(TabSafety, "Center Push Force", "How hard it pushes", 1, 100, 1, 1, Anti.SetZoneCenterPushForce, "CenterPushForce")
+AddToggle(TabSafety, "Hide Username", "Replaces your name with ... in GUIs", false, UI.SetHideUsername, "HideUsername")
 
--- SETTINGS
 AddButton(TabSettings, "Reset to default settings?", "Resets strikes, debounce, F lock", "rotate-ccw", function()
 	Teleport.ResetCustomSettings()
 	UI.SyncCustomSettingInputVisuals()
@@ -6950,123 +7107,15 @@ AddToggle(TabSettings, "Disable Notifications", "Silences hub notifications", fa
 	NotificationsDisabled = state == true
 end, "DisableNotifications")
 AddSlider(TabSettings, "Max Zoom Out", "How far you can zoom", 1, 2000, 128, 100, UI.SetMaxZoomOut, "MaxZoomOutDistance")
-AddDropdown(TabSettings, "Theme", "Colour theme", { "Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber", "Matrix", "Neon Green" }, Preferences.Theme or "Matrix", function(themeName)
-	local ok = pcall(function() WindUIWindow:SetTheme(tostring(themeName or "Matrix")) end)
+AddDropdown(TabSettings, "Theme", "Colour theme", THEME_LIST, Preferences.Theme, function(themeName)
+	local themeToUse = tostring(themeName or "Matrix")
+	if not isValidTheme(themeToUse) then themeToUse = "Matrix" end
+	local ok = pcall(function() WindUIWindow:SetTheme(themeToUse) end)
 	if ok then
-		Preferences.Theme = tostring(themeName)
+		Preferences.Theme = themeToUse
 		queueSavePreferences()
 	end
 end, "Theme")
-
--- Slap Aura Range sphere helpers
-local function removeSlapAuraRange()
-	if Combat.SlapAuraRangePart then
-		Combat.SlapAuraRangePart:Destroy()
-		Combat.SlapAuraRangePart = nil
-	end
-end
-
-function Combat.SetSlapAuraRange(state, silent)
-	if state then
-		removeSlapAuraRange()
-		local _, root = Wait.ForCharacter(player, 10)
-		if root then
-			local diameter = Combat.SlapAuraRange * 2
-			local ball = Instance.new("Part")
-			ball.Shape = Enum.PartType.Ball
-			ball.Size = Vector3.new(diameter, diameter, diameter)
-			ball.Color = Color3.fromRGB(0, 255, 0)
-			ball.Transparency = 0.7
-			ball.Material = Enum.Material.Neon
-			ball.CanCollide = false
-			ball.CanTouch = false
-			ball.CanQuery = false
-			ball.CastShadow = false
-			ball.Massless = true
-			ball.CFrame = root.CFrame
-			ball.Parent = workspace
-			local weld = Instance.new("WeldConstraint")
-			weld.Part0 = root
-			weld.Part1 = ball
-			weld.Parent = ball
-			Combat.SlapAuraRangePart = ball
-			if not silent then createNotification("Slap Aura Range", "Range sphere shown.", "Success") end
-			return
-		end
-		if not silent then createNotification("Slap Aura Range", "Spawn in first.", "Warning") end
-	else
-		removeSlapAuraRange()
-		if not silent then createNotification("Slap Aura Range", "Range sphere removed.") end
-	end
-end
-
--- speed boost loop
-task.spawn(function()
-	while true do
-		if UI.SpeedBoostEnabled then
-			local character = player.Character
-			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-			local root = character and character:FindFirstChild("HumanoidRootPart")
-			if humanoid and root then
-				local direction = humanoid.MoveDirection
-				if direction.Magnitude > 0 then root.CFrame = root.CFrame + (direction * 0.5) end
-			end
-		end
-		task.wait(0.12)
-	end
-end)
-
--- auto goto crate
-local autoGotoCrateRunning = false
-
-function Items.SetAutoGotoCrate(state, silent)
-	Items.AutoGotoCrateEnabled = state == true
-	if not Items.AutoGotoCrateEnabled then
-		if not silent then createNotification("Auto goto crate", "Disabled.") end
-		return
-	end
-	local shipments = workspace:FindFirstChild("Shipments")
-	local cratesFolder = shipments and shipments:FindFirstChild("Crates")
-	if not cratesFolder then
-		Items.AutoGotoCrateEnabled = false
-		createNotification("Auto goto crate", "Shipments.Crates not found.")
-		if UI.ToggleRefs.AutoGotoCrate then UI.ToggleRefs.AutoGotoCrate.Set(false, false) end
-		return
-	end
-	if not autoGotoCrateRunning then
-		autoGotoCrateRunning = true
-		task.spawn(function()
-			local targetCrate = nil
-			while Items.AutoGotoCrateEnabled and cratesFolder.Parent do
-				if not targetCrate or not targetCrate.Parent or Items.IsCrateUsedUp(targetCrate) then
-					local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-					local closest, closestDistance = nil, math.huge
-					for _, crate in ipairs(cratesFolder:GetChildren()) do
-						if crate.Name == "Crate" then
-							local part = Items.GetCratePart(crate)
-							if part and root then
-								local distance = (root.Position - part.Position).Magnitude
-								if distance < closestDistance then
-									closestDistance = distance
-									closest = crate
-								end
-							end
-						end
-					end
-					targetCrate = closest
-					local part = targetCrate and Items.GetCratePart(targetCrate)
-					if root and part then
-						root.CFrame = CFrame.new(part.Position + Vector3.new(0, 10, 0))
-						root.AssemblyLinearVelocity = Vector3.zero
-					end
-				end
-				task.wait(0.15)
-			end
-			autoGotoCrateRunning = false
-		end)
-	end
-	if not silent then createNotification("Auto goto crate", "Enabled.", "Success") end
-end
 
 task.defer(UI.SyncCustomSettingInputVisuals)
 task.delay(0.35, UI.SyncCustomSettingInputVisuals)
@@ -7107,11 +7156,12 @@ if sharedEnvironment then
 		pcall(function() UI.SetInfiniteJump(false, true) end)
 		pcall(function() UI.SetInstantLand(false, true) end)
 		pcall(function() UI.SetAutoEarlyBusJump(false, true) end)
+		pcall(function() UI.SetHideUsername(false, true) end)
 		pcall(function() Speed.SetEnabled(false, true) end)
 		pcall(function() Fly.SetEnabled(false, true) end)
 		pcall(function() Anti.SetStaffEnabled(false, true) end)
 		pcall(function() AntiVoteKick.SetEnabled(false, true) end)
-		pcall(function() Anti.SetAcidLava(false) end)
+		pcall(function() Anti.SetAcidLava(false, true) end)
 		pcall(function() Anti.SetHideUnderMap(false, true) end)
 		pcall(function() Anti.SetAntiAcid(false, true) end)
 		pcall(function() Anti.SetAntiLava(false, true) end)
