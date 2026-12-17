@@ -22,10 +22,27 @@ FIX LOG (anticheat + lag):
 - Native Fly kept (CFrame + Velocity modes) with respawn re-apply.
 - EARLY AUTO COLLECT replaced with Pumpkin Hub's logic: Remotes.Item pickup (no F key), raw CFrame
   side snaps, Pumpkin pacing, bomb-once-per-round, bus jump + 10s hold + glider purge, auto re-arm.
+
+FIX LOG 2 (load order + item collect):
+- Movement bypass load is pcall'd: a dead fetch or error in it no longer kills the whole hub.
+- WindUI load retries the release asset, then the raw mirror, and reports the real reason if both fail.
+- CreateWindow no longer receives an unregistered theme; custom themes register through a shim that
+  supports both AddTheme signatures, and the dropdown labels now match the registered names.
+- Early Auto Collect toggle had no Desc, so the callback landed in the default slot and the key landed
+  in the callback slot -> safeTask bailed and the toggle fired nothing. Desc restored.
+- Remotes.Item pickup falls back to a descendant scan, and ItemId is read off the tool as well as the handle.
 ]]
 
 print("[SVCLUTCHER HUB] no-tween random TP + tools tab + anti votekick loaded")
-loadstring(game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua"))()
+do
+	local ok, err = pcall(function()
+		local raw = game:HttpGet("https://raw.githubusercontent.com/SHAITHESCRIPTER/Slaproyalemovementbypasses/refs/heads/main/Movementsr.lua", true)
+		local fn, cerr = loadstring(raw)
+		if not fn then error("movement compile: " .. tostring(cerr), 0) end
+		fn()
+	end)
+	if not ok then warn("[SVC] movement bypass failed, hub continues: " .. tostring(err)) end
+end
 
 local Services = {
 	Players = game:GetService("Players"),
@@ -334,7 +351,37 @@ end
 nukeStrayHubGuis()
 clearUnderMapSafetyPlatform()
 
-local WindUI = loadstring(game:HttpGet("https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"))()
+-- WindUI: retry the release asset, then the raw mirror, then fail loudly.
+local WindUI = (function()
+	local sources = {
+		"https://github.com/Footagesus/WindUI/releases/latest/download/main.lua",
+		"https://raw.githubusercontent.com/Footagesus/WindUI/main/main.lua",
+	}
+	local errors = {}
+	for _, url in ipairs(sources) do
+		local ok, result = pcall(function()
+			local raw = game:HttpGet(url, true)
+			local fn, compileError = loadstring(raw)
+			if not fn then error("compile: " .. tostring(compileError), 0) end
+			return fn()
+		end)
+		if ok and type(result) == "table" and type(result.CreateWindow) == "function" then
+			return result
+		end
+		table.insert(errors, tostring(url) .. " -> " .. tostring(result))
+		warn("[SVCLUTCHER HUB] WindUI source failed: " .. tostring(url) .. " -> " .. tostring(result))
+	end
+	error("WindUI failed to load:\n  " .. table.concat(errors, "\n  "), 0)
+end)()
+
+-- AddTheme exists in two shapes depending on WindUI version. Cover both.
+local function addThemeCompat(theme)
+	if type(theme) ~= "table" then return end
+	local name = theme.Name or theme.name
+	if not name then return end
+	pcall(function() WindUI:AddTheme(name, theme) end)
+	pcall(function() WindUI:AddTheme(theme) end)
+end
 
 local Settings = nil
 local NotificationsDisabled = false
@@ -3204,6 +3251,15 @@ function PK.GetItemRemote()
 		PK.ItemRemote = itemRemote
 		return itemRemote
 	end
+	for _, object in ipairs(ReplicatedStorage:GetDescendants()) do
+		if object:IsA("RemoteEvent") then
+			local lower = string.lower(object.Name)
+			if lower == "item" or string.find(lower, "item", 1, true) or string.find(lower, "pickup", 1, true) then
+				PK.ItemRemote = object
+				return object
+			end
+		end
+	end
 	return nil
 end
 
@@ -3286,7 +3342,7 @@ function PK.Pickup(handle)
 	if not PK.Enabled then return false end
 	if not PK.CountdownAllowed() then return false end
 	if not handle or not handle.Parent then return false end
-	local id = handle:GetAttribute("ItemId")
+	local id = handle:GetAttribute("ItemId") or (handle.Parent and handle.Parent:GetAttribute("ItemId"))
 	if not id then return false end
 	local remote = PK.GetItemRemote()
 	if not remote then return false end
@@ -5690,12 +5746,12 @@ Players.PlayerRemoving:Connect(function(otherPlayer)
 end)
 
 pcall(function()
-	WindUI:AddTheme({ Name = "《《Neon Orchid》》", Toggle = "#33C759", Accent = "#CC33FF", Outline = "#FF66DD", Text = "#FFF5FB", PlaceholderText = "#D4A0C6", Background = "#180D18", Dialog = "#241524", Icon = "#FF99DD" })
-	WindUI:AddTheme({ Name = "《《¿?¿?》》", Toggle = "#33C759", Accent = "#6644CC", Outline = "#8866EE", Text = "#E6E0F8", PlaceholderText = "#8878B0", Background = "#06040E", Dialog = "#0E0A1A", Icon = "#6644CC" })
-	WindUI:AddTheme({ Name = "☆☆☆☆", Toggle = "#33C759", Accent = "#FF6B35", Outline = "#FF9966", Text = "#FFF4EE", PlaceholderText = "#D4A888", Background = "#140A06", Dialog = "#22120A", Icon = "#FF6B35" })
-	WindUI:AddTheme({ Name = "Matrix", Toggle = "#33C759", Accent = "#00FF41", Outline = "#33FF66", Text = "#E0FFE8", PlaceholderText = "#66CC77", Background = "#000A02", Dialog = "#001405", Icon = "#00FF41" })
-	WindUI:AddTheme({ Name = "《《Cyber Lime》》", Toggle = "#33C759", Accent = "#B6FF00", Outline = "#D4FF66", Text = "#F4FFE0", PlaceholderText = "#A8CC77", Background = "#0A0E00", Dialog = "#141C00", Icon = "#B6FF00" })
-	WindUI:AddTheme({ Name = "《《OPTIMISED TERMINAL》》", Toggle = "#33C759", Accent = "#39FF14", Outline = "#7CFF66", Text = "#F0FFF0", PlaceholderText = "#88CC88", Background = "#020A02", Dialog = "#041404", Icon = "#39FF14" })
+	addThemeCompat({ Name = "《《Neon Orchid》》", Toggle = "#33C759", Accent = "#CC33FF", Outline = "#FF66DD", Text = "#FFF5FB", PlaceholderText = "#D4A0C6", Background = "#180D18", Dialog = "#241524", Icon = "#FF99DD" })
+	addThemeCompat({ Name = "《《¿?¿?》》", Toggle = "#33C759", Accent = "#6644CC", Outline = "#8866EE", Text = "#E6E0F8", PlaceholderText = "#8878B0", Background = "#06040E", Dialog = "#0E0A1A", Icon = "#6644CC" })
+	addThemeCompat({ Name = "☆☆☆☆", Toggle = "#33C759", Accent = "#FF6B35", Outline = "#FF9966", Text = "#FFF4EE", PlaceholderText = "#D4A888", Background = "#140A06", Dialog = "#22120A", Icon = "#FF6B35" })
+	addThemeCompat({ Name = "Matrix", Toggle = "#33C759", Accent = "#00FF41", Outline = "#33FF66", Text = "#E0FFE8", PlaceholderText = "#66CC77", Background = "#000A02", Dialog = "#001405", Icon = "#00FF41" })
+	addThemeCompat({ Name = "《《Cyber Lime》》", Toggle = "#33C759", Accent = "#B6FF00", Outline = "#D4FF66", Text = "#F4FFE0", PlaceholderText = "#A8CC77", Background = "#0A0E00", Dialog = "#141C00", Icon = "#B6FF00" })
+	addThemeCompat({ Name = "《《OPTIMISED TERMINAL》》", Toggle = "#33C759", Accent = "#39FF14", Outline = "#7CFF66", Text = "#F0FFF0", PlaceholderText = "#88CC88", Background = "#020A02", Dialog = "#041404", Icon = "#39FF14" })
 end)
 
 local PREFERENCES_FOLDER = "SVCLUTCHER_HUB"
@@ -5993,7 +6049,7 @@ local WindUIWindow = WindUI:CreateWindow({
 	Size = UDim2.fromOffset(580, 460),
 	ToggleKey = Enum.KeyCode.T,
 	Transparent = true,
-	Theme = Preferences.Theme or "Matrix",
+	Theme = "Dark",
 	SideBarWidth = 200,
 })
 
@@ -9152,7 +9208,7 @@ AddToggle(TabCombat, "Kill Player (Can cause kicks)", "TELEPORTS ON THE TARGET O
 AddButton(TabBETA, "Collect Crates", "Teleports under each crate and collects them in order USELESS", "box", Items.CollectCrates)
 AddToggle(TabBETA, "Auto collect crates", "Rapidly slaps tracked meteor crates USELESS", false, Items.SetFastCollectCrates, "FastCollectCrates")
 AddToggle(TabBETA, "Crate Aura", "Slaps nearby meteor crates without teleporting USELESS", false, Items.SetCrateAura, "CrateAura")
-local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect CAN CAUSE KICK", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
+local _, earlyCollectRef = AddToggle(TabBETA, "Early Auto Collect CAN CAUSE KICK", "SNAGS PRIORITY ITEMS DURING THE 3 SECOND COUNTDOWN", false, Items.SetEarlyAutoCollect, "EarlyAutoCollect")
 Items.EarlyAutoCollectToggle = earlyCollectRef
 AddDropdown(TabBETA, "Early Collect Speed", "Pumpkin pacing. Fast collects more per pass", { "Slow", "Fast" }, "Fast", Items.SetEarlyCollectMode, "EarlyCollectSpeed")
 AddToggle(TabBETA, "Collect after bus", "Jump out, hold 10s, then collect. Off = stay in bus", true, Items.SetEarlyCollectContinueAfterBus, "EarlyCollectAfterBus")
@@ -9204,8 +9260,8 @@ end, "DisableNotifications")
 AddSlider(TabSettings, "Max Zoom Out Distance (Use after landing)", "How far u can zoom out", 1, 2000, 128, 100, UI.SetMaxZoomOut, "MaxZoomOutDistance")
 
 local allThemeNames = {
-	"Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber", "Neon Orchid",
-	"Cyber Lime", "Solar Flare", "Ocean Sync", "Rose Terminal", "Midnight Purple", "Sakura", "Arctic",
+	"Dark", "Light", "Rose", "Crimson", "Plant", "Indigo", "Sky", "Violet", "Amber", "《《Neon Orchid》》",
+	"《《Cyber Lime》》", "Solar Flare", "Ocean Sync", "Rose Terminal", "Midnight Purple", "Sakura", "Arctic",
 	"Ember", "Toxic", "Phantom", "Cotton Candy", "Void", "Sunset", "Matrix"
 }
 AddDropdown(TabSettings, "Theme", "Change the color theme", allThemeNames, Preferences.Theme or "Matrix", applyTheme, "Theme")
