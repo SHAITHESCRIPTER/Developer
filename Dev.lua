@@ -16,7 +16,7 @@ FIX LOG (anticheat + lag):
 - Anti-VoteKick: watches chat + PlayerGui, auto-votes before the kick lands.
 - Fly fixed: mobile MoveDirection fallback, faster teleport handoff, clean platformstand.
 - Slap pipeline throttled: 18/s refill, 0.12s per-part gap, 1 drain per tick, 6 token bucket, 32 queue cap.
-- Strike policy tightened to 3 strikes / 6s lock / 0.55s debounce.
+- Strike policy tightened: 3 strikes / 6s lock / 0.55s debounce.
 - GetAllItems snap instead of tween; hide-username scan throttled; ESP/ItemESP/bomb/zone/crate loops slowed.
 - Anti-Staff kick bypasses the movement script's __namecall Kick hook so it actually leaves.
 - Native Fly kept (CFrame + Velocity modes) with respawn re-apply.
@@ -31,6 +31,16 @@ FIX LOG 2 (load order + item collect):
 - Early Auto Collect toggle had no Desc, so the callback landed in the default slot and the key landed
   in the callback slot -> safeTask bailed and the toggle fired nothing. Desc restored.
 - Remotes.Item pickup falls back to a descendant scan, and ItemId is read off the tool as well as the handle.
+
+FIX LOG 3 (kick pacing + terminal):
+- Every early-collect snap now goes through PK.Snap: enforced minimum gap, a round budget that forces a
+  breathing pause after N snaps, velocity zeroed, and a settle wait before the next one.
+- Ragdoll/falling snaps are held until the character is settled instead of being fired through.
+- Bus handoff reordered: fire BusJumping, wait for the torso to actually come back, settle, THEN snap.
+  Snapping out of a moving bus was the main early-collect kick.
+- Fast gap only during the countdown window; slow gap plus budget pause for the rest of the round.
+- Terminal no longer destroys and re-adds every row. Rows are keyed and diffed in place, scroll position
+  is preserved, dead items stay listed but dimmed, clicks are debounced, and the footer shows the lock timer.
 ]]
 
 print("[SVCLUTCHER HUB] no-tween random TP + tools tab + anti votekick loaded")
@@ -3198,9 +3208,7 @@ end
 -- EARLY ITEM COLLECT (ported from Pumpkin Hub)
 -- Pickup = Remotes.Item:FireServer(ItemId), not the F key.
 -- Teleport = raw CFrame snap to a clear side of the item.
--- Pacing = Pumpkin's own fixed waits. No strike/cooldown gate.
--- Survives the bus, keeps collecting through the round,
--- and re-arms itself for the next round automatically.
+-- Every snap is routed through PK.Snap so it is rate limited and settled.
 --==================================================
 
 local PK = {
@@ -3223,6 +3231,13 @@ local PK = {
 	ItemRemote = nil,
 	BusRemote = nil,
 	RoundWatcherStarted = false,
+	LastTPAt = 0,
+	FastGap = 0.2,
+	SlowGap = 0.75,
+	TPCount = 0,
+	TPBudget = 9,
+	BudgetPauseUntil = 0,
+	BudgetPauseLen = 1.4,
 }
 
 PK.AllowedTools = {
@@ -3365,6 +3380,67 @@ local function pickSide(toolPos, distance)
 	return toolPos + right * (distance + 2)
 end
 
+function PK.IsSettled()
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not humanoid or not root or humanoid.Health <= 0 then return false end
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.Physics
+		or state == Enum.HumanoidStateType.FallingDown then return false end
+	if humanoid.PlatformStand then return false end
+	local velocity = root.AssemblyLinearVelocity
+	return Vector3.new(velocity.X, 0, velocity.Z).Magnitude < 26
+end
+
+function PK.WaitSettled(timeout)
+	local deadline = os.clock() + (timeout or 0.6)
+	while os.clock() < deadline do
+		if not PK.Enabled then return false end
+		if PK.IsSettled() then return true end
+		task.wait(0.03)
+	end
+	return PK.IsSettled()
+end
+
+-- every snap goes through here: min gap, round budget pause, velocity zeroed
+function PK.Snap(root, cframe, lookAt)
+	if not root or not root.Parent or typeof(cframe) ~= "CFrame" then return false end
+
+	if PK.RoundActive then
+		if PK.TPCount >= PK.TPBudget then
+			PK.TPCount = 0
+			PK.BudgetPauseUntil = os.clock() + PK.BudgetPauseLen
+		end
+		while os.clock() < PK.BudgetPauseUntil do
+			if not PK.Enabled or not root.Parent then return false end
+			task.wait(0.05)
+		end
+	else
+		PK.TPCount = 0
+		PK.BudgetPauseUntil = 0
+	end
+
+	local gap = PK.RoundActive and PK.SlowGap or PK.FastGap
+	while os.clock() - PK.LastTPAt < gap do
+		if not PK.Enabled or not root.Parent then return false end
+		task.wait(0.02)
+	end
+	if not root.Parent then return false end
+
+	local look = lookAt and Vector3.new(lookAt.X, cframe.Position.Y, lookAt.Z)
+	if look and (look - cframe.Position).Magnitude > 0.1 then
+		root.CFrame = CFrame.lookAt(cframe.Position, look)
+	else
+		root.CFrame = cframe
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.AssemblyAngularVelocity = Vector3.zero
+	PK.LastTPAt = os.clock()
+	PK.TPCount += 1
+	return true
+end
+
 function PK.TPToToolWithoutPickup(tool)
 	if not tool or not tool.Parent then return false end
 	local root = PK.GetRoot()
@@ -3372,9 +3448,8 @@ function PK.TPToToolWithoutPickup(tool)
 	if not root or not handle then return false end
 	PK.RefreshRayFilter()
 	local toolPos = handle.Position
-	root.CFrame = CFrame.new(pickSide(toolPos, 3), toolPos)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
+	if not PK.Snap(root, CFrame.new(pickSide(toolPos, 3), toolPos)) then return false end
+	PK.WaitSettled(0.7)
 	return true
 end
 
@@ -3390,19 +3465,18 @@ function PK.TPWaitLookPickup(tool)
 	PK.LastPicked = tool
 	PK.RefreshRayFilter()
 
-	local toolPos = handle.Position
-	root.CFrame = CFrame.new(pickSide(toolPos, 2), toolPos)
-	root.AssemblyLinearVelocity = Vector3.zero
-	root.AssemblyAngularVelocity = Vector3.zero
+	if not PK.IsSettled() then PK.WaitSettled(1) end
 
-	task.wait(PK.Mode == "Fast" and 0.3 or 0.5)
+	local toolPos = handle.Position
+	if not PK.Snap(root, CFrame.new(pickSide(toolPos, 2), toolPos)) then return false end
+	PK.WaitSettled(0.7)
 
 	if not PK.Enabled or PK.Cooldown or not PK.CountdownAllowed() then return false end
 	if not handle or not handle.Parent then return false end
 
-	root.CFrame = CFrame.new(root.Position, toolPos)
+	root.CFrame = CFrame.new(root.Position, Vector3.new(toolPos.X, root.Position.Y, toolPos.Z))
 	local success = PK.Pickup(handle)
-	task.wait(PK.Mode == "Fast" and 0.2 or 0.4)
+	task.wait(PK.Mode == "Fast" and 0.22 or 0.4)
 	return success
 end
 
@@ -3442,6 +3516,7 @@ function PK.CollectItems(amount)
 			if picked >= amount then break end
 			if not PK.Enabled or PK.Cooldown then break end
 			if not PK.CountdownAllowed() then break end
+			if not PK.IsSettled() then PK.WaitSettled(0.8) end
 			if tool and tool.Parent then
 				if not (tool.Name == "Bomb" and PK.BombTeleported) then
 					if PK.TPWaitLookPickup(tool) then
@@ -3515,6 +3590,9 @@ function PK.AfterRound(reason)
 	PK.BusRunning = false
 	PK.LastPicked = nil
 	PK.ResetRound()
+	PK.LastTPAt = 0
+	PK.BudgetPauseUntil = 0
+	PK.TPCount = 0
 	PK.StopGliderDeleter()
 	setMovementPaused(false)
 	if PK.Enabled and reason then
@@ -3560,7 +3638,25 @@ function PK.StartBusCollection()
 		pcall(function() busRemote:FireServer() end)
 		UI.JumpBusExitSent = true
 	end
-	task.wait(0.1)
+	if not PK.Enabled then PK.BusRunning = false return end
+
+	-- stay put until the server actually drops us out of the bus.
+	-- snapping out of a moving bus is the main early-collect kick.
+	local startedAt = os.clock()
+	local exitedBus = false
+	while os.clock() - startedAt < 4 do
+		if not PK.Enabled then PK.BusRunning = false return end
+		local torso = PK.GetTorso()
+		if torso and torso.Transparency < 1 then
+			exitedBus = true
+			break
+		end
+		task.wait(0.05)
+	end
+	if not exitedBus then PK.BusRunning = false return end
+
+	PK.WaitSettled(1.2)
+	task.wait(0.15)
 	if not PK.Enabled then PK.BusRunning = false return end
 
 	local tool = nil
@@ -3574,19 +3670,6 @@ function PK.StartBusCollection()
 
 	task.wait(0.2)
 	if not PK.Enabled then PK.BusRunning = false return end
-
-	local startedAt = os.clock()
-	local exitedBus = false
-	while os.clock() - startedAt < 10 do
-		if not PK.Enabled then PK.BusRunning = false return end
-		local torso = PK.GetTorso()
-		if torso and torso.Transparency < 1 then
-			exitedBus = true
-			break
-		end
-		task.wait(0.05)
-	end
-	if not exitedBus then PK.BusRunning = false return end
 
 	task.wait(10)
 	if not PK.Enabled then PK.BusRunning = false return end
@@ -8389,13 +8472,13 @@ end
 	local TeleportMenu = {
 		Gui = nil, Window = nil, Rows = nil, TabButtons = {},
 		ActiveTab = Preferences.TeleportMenuTab or "Items",
-		PlayerAddedConnection = nil, PlayerRemovingConnection = nil, Status = nil
+		PlayerAddedConnection = nil, PlayerRemovingConnection = nil, Status = nil,
+		Buttons = {}, RenderTab = nil
 	}
 
 	local renderTeleportMenuRows
 
 	local function refreshToolsRows()
-		TeleportMenu.LastRowsSignature = nil
 		if TeleportMenu.ActiveTab == "Tools" then renderTeleportMenuRows() end
 	end
 
@@ -8409,37 +8492,36 @@ end
 		refreshToolsRows()
 	end
 
+	-- stable list: every known name is always a row, dead ones are just dimmed
 	local function getTeleportRows(tabName)
 		local rows = {}
 		if tabName == "Items" then
 			local itemOrder, liveNames = buildItemTeleportMenuNames()
 			for _, itemName in ipairs(itemOrder) do
-				if liveNames[Utility.NormalizeName(itemName)] then
-					table.insert(rows, {
-						Title = itemName,
-						Callback = function()
-							if itemName == "Meteor Crate" then
-								Items.TeleportToCrate()
-							else
-								Items.TeleportTo(itemName)
-							end
-							task.delay(0.6, function()
-								if TeleportMenu.ActiveTab == "Items" then
-									TeleportMenu.LastRowsSignature = nil
-									renderTeleportMenuRows()
-								end
-							end)
-						end,
-					})
-				end
+				local key = Utility.NormalizeName(itemName)
+				local live = liveNames[key] == true
+				table.insert(rows, {
+					Key = "item:" .. key,
+					Title = itemName,
+					Live = live,
+					Callback = function()
+						if itemName == "Meteor Crate" then
+							Items.TeleportToCrate()
+						else
+							Items.TeleportTo(itemName)
+						end
+					end,
+				})
 			end
 		elseif tabName == "Players" then
-			table.insert(rows, { Title = "G○T○ N€@R€$+ ENTITY", Callback = Combat.TeleportToNearestPlayer })
-			table.insert(rows, { Title = "Teleport To L0WEST// ♡♡♡♡", Callback = Combat.TeleportToLowestHealthPlayer })
+			table.insert(rows, { Key = "p:nearest", Title = "G○T○ N€@R€$+ ENTITY", Live = true, Callback = Combat.TeleportToNearestPlayer })
+			table.insert(rows, { Key = "p:lowest", Title = "Teleport To L0WEST// ♡♡♡♡", Live = true, Callback = Combat.TeleportToLowestHealthPlayer })
 			for _, targetPlayer in ipairs(Players:GetPlayers()) do
 				if targetPlayer ~= player then
 					table.insert(rows, {
+						Key = "p:" .. targetPlayer.Name,
 						Title = getPlayerTeleportLabel(targetPlayer),
+						Live = true,
 						Callback = function() Combat.TeleportToPlayer(targetPlayer) end,
 					})
 				end
@@ -8447,24 +8529,32 @@ end
 		elseif tabName == "Locations" then
 			for _, location in ipairs(Teleport.Locations) do
 				table.insert(rows, {
+					Key = "loc:" .. location.Name,
 					Title = location.Name,
+					Live = true,
 					Callback = function() Teleport.ToLocation(location.Name, location.Position) end,
 				})
 			end
 		elseif tabName == "Tools" then
 			table.insert(rows, {
+				Key = "t:fly",
 				Title = "FLY [" .. (Fly.Enabled and "ON" or "OFF") .. "]",
+				Live = true,
 				Callback = function() toggleFromGreenUi("Fly", function() return Fly.Enabled end, function() Fly.SetEnabled(not Fly.Enabled) end) end,
 			})
 			table.insert(rows, {
+				Key = "t:flyspeed",
 				Title = "FLY SPEED - " .. tostring(Fly.Speed),
+				Live = true,
 				Callback = function()
 					Fly.SetSpeed(Fly.Speed >= Fly.Max and Fly.Min or (Fly.Speed + 10))
 					refreshToolsRows()
 				end,
 			})
 			table.insert(rows, {
+				Key = "t:votekick",
 				Title = "ANTI-VOTEKICK [" .. (AntiVoteKick.Enabled and "ON" or "OFF") .. "]",
+				Live = true,
 				Callback = function() toggleFromGreenUi("AntiVoteKick", function() return AntiVoteKick.Enabled end, function() AntiVoteKick.SetEnabled(not AntiVoteKick.Enabled) end) end,
 			})
 		end
@@ -8692,10 +8782,12 @@ end
 	local TERM_PANEL = Color3.fromRGB(7, 18, 11)
 	local TERM_ROW = Color3.fromRGB(10, 24, 15)
 	local TERM_ROW_HOVER = Color3.fromRGB(0, 44, 20)
+	local TERM_ROW_DEAD = Color3.fromRGB(8, 16, 10)
 	local TERM_ACCENT = Color3.fromRGB(0, 255, 65)
 	local TERM_ACCENT_TEXT = Color3.fromRGB(0, 12, 4)
 	local TERM_DIM = Color3.fromRGB(0, 150, 45)
 	local TERM_TEXT = Color3.fromRGB(190, 255, 205)
+	local TERM_DEAD_TEXT = Color3.fromRGB(70, 110, 80)
 	local TERM_FONT = Enum.Font.Code
 
 	local TELEPORT_TAB_LABELS = { Items = "《ITEMS》", Players = "《PLAYERS》", Locations = "《LOCATIONS》", Tools = "《TOOLS》" }
@@ -8726,67 +8818,120 @@ end
 		end
 	end
 
+	local function updateStatus(rowCount)
+		if not TeleportMenu.Status then return end
+		local lockLeft = Teleport.GetCooldownLeft and Teleport.GetCooldownLeft() or 0
+		local suffix = lockLeft > 0 and ("LOCKED " .. tostring(lockLeft) .. "s") or "LINK OK"
+		TeleportMenu.Status.Text = string.format("> %s // %02d TARGETS // %s", string.upper(TeleportMenu.ActiveTab), rowCount, suffix)
+		TeleportMenu.Status.TextColor3 = lockLeft > 0 and Color3.fromRGB(255, 190, 70) or TERM_DIM
+	end
+
+	local function applyRowState(button, row)
+		if row.Live == false then
+			button.BackgroundColor3 = TERM_ROW_DEAD
+			button.TextColor3 = TERM_DEAD_TEXT
+			button.BackgroundTransparency = 0.45
+		else
+			button.BackgroundColor3 = TERM_ROW
+			button.TextColor3 = TERM_TEXT
+			button.BackgroundTransparency = 0.15
+		end
+	end
+
+	local function createRowButton(row, order, rowHeight)
+		local button = Instance.new("TextButton")
+		button.Name = "Part"
+		button.LayoutOrder = order
+		button.Size = UDim2.new(1, 0, 0, rowHeight)
+		button.BackgroundColor3 = TERM_ROW
+		button.BackgroundTransparency = 0.15
+		button.BorderSizePixel = 0
+		button.AutoButtonColor = false
+		button.Font = TERM_FONT
+		button.Text = ""
+		button.TextColor3 = TERM_TEXT
+		button.TextSize = isTouchDevice and 13 or 12
+		button.TextXAlignment = Enum.TextXAlignment.Left
+		button.TextTruncate = Enum.TextTruncate.AtEnd
+		button.Parent = TeleportMenu.Rows
+		styleCorner(button, 4)
+		addTermStroke(button, TERM_DIM, 0.7)
+		local padding = Instance.new("UIPadding")
+		padding.Name = "Part"
+		padding.PaddingLeft = UDim.new(0, 10)
+		padding.PaddingRight = UDim.new(0, 8)
+		padding.Parent = button
+		button.MouseEnter:Connect(function()
+			local data = button.RowData
+			if data and data.Live == false then return end
+			button.BackgroundColor3 = TERM_ROW_HOVER
+			button.BackgroundTransparency = 0
+			button.TextColor3 = TERM_ACCENT
+		end)
+		button.MouseLeave:Connect(function()
+			local data = button.RowData
+			if data then applyRowState(button, data) end
+		end)
+		button.Activated:Connect(function()
+			if os.clock() - (button.LastClick or 0) < 0.35 then return end
+			button.LastClick = os.clock()
+			local data = button.RowData
+			if not data then return end
+			if data.Live == false then
+				createNotification("Teleport", "Nothing live for that entry.", "Info", nil, 2)
+				return
+			end
+			button.BackgroundColor3 = TERM_ACCENT
+			button.TextColor3 = TERM_ACCENT_TEXT
+			task.delay(0.12, function()
+				if button.Parent then
+					button.BackgroundColor3 = TERM_ROW_HOVER
+					button.TextColor3 = TERM_ACCENT
+				end
+			end)
+			safeTask(data.Callback)
+		end)
+		return button
+	end
+
+	-- keyed diff: existing buttons are updated in place, so no flicker and no scroll jump
 	function renderTeleportMenuRows()
 		if not TeleportMenu.Rows then return end
 		updateTeleportMenuTabs()
 		local rows = getTeleportRows(TeleportMenu.ActiveTab)
-		local signatureParts = { TeleportMenu.ActiveTab }
-		for _, row in ipairs(rows) do table.insert(signatureParts, tostring(row.Title)) end
-		local signature = table.concat(signatureParts, "|")
-		if TeleportMenu.Status then
-			TeleportMenu.Status.Text = string.format("> %s // %02d TARGETS // LINK OK", string.upper(TeleportMenu.ActiveTab), #rows)
+
+		if TeleportMenu.RenderTab ~= TeleportMenu.ActiveTab then
+			TeleportMenu.RenderTab = TeleportMenu.ActiveTab
+			for key, button in pairs(TeleportMenu.Buttons) do
+				button:Destroy()
+				TeleportMenu.Buttons[key] = nil
+			end
 		end
-		if TeleportMenu.LastRowsSignature == signature then return end
-		TeleportMenu.LastRowsSignature = signature
-		for _, child in ipairs(TeleportMenu.Rows:GetChildren()) do
-			if child:IsA("TextButton") then child:Destroy() end
+
+		local wanted = {}
+		for _, row in ipairs(rows) do wanted[row.Key] = row end
+		for key, button in pairs(TeleportMenu.Buttons) do
+			if not wanted[key] then
+				button:Destroy()
+				TeleportMenu.Buttons[key] = nil
+			end
 		end
+
+		local keepScroll = TeleportMenu.Rows.CanvasPosition
 		local rowHeight = isTouchDevice and 44 or 36
 		for index, row in ipairs(rows) do
-			local button = Instance.new("TextButton")
-			button.Name = "Part"
+			local button = TeleportMenu.Buttons[row.Key]
+			if not button then
+				button = createRowButton(row, index, rowHeight)
+				TeleportMenu.Buttons[row.Key] = button
+			end
+			button.RowData = row
 			button.LayoutOrder = index
-			button.Size = UDim2.new(1, 0, 0, rowHeight)
-			button.BackgroundColor3 = TERM_ROW
-			button.BackgroundTransparency = 0.15
-			button.BorderSizePixel = 0
-			button.AutoButtonColor = false
-			button.Font = TERM_FONT
 			button.Text = string.format("> [%02d] %s", index, string.upper(tostring(row.Title or "TELEPORT")))
-			button.TextColor3 = TERM_TEXT
-			button.TextSize = isTouchDevice and 13 or 12
-			button.TextXAlignment = Enum.TextXAlignment.Left
-			button.TextTruncate = Enum.TextTruncate.AtEnd
-			button.Parent = TeleportMenu.Rows
-			styleCorner(button, 4)
-			addTermStroke(button, TERM_DIM, 0.7)
-			local padding = Instance.new("UIPadding")
-			padding.Name = "Part"
-			padding.PaddingLeft = UDim.new(0, 10)
-			padding.PaddingRight = UDim.new(0, 8)
-			padding.Parent = button
-			button.MouseEnter:Connect(function()
-				button.BackgroundColor3 = TERM_ROW_HOVER
-				button.BackgroundTransparency = 0
-				button.TextColor3 = TERM_ACCENT
-			end)
-			button.MouseLeave:Connect(function()
-				button.BackgroundColor3 = TERM_ROW
-				button.BackgroundTransparency = 0.15
-				button.TextColor3 = TERM_TEXT
-			end)
-			button.Activated:Connect(function()
-				button.BackgroundColor3 = TERM_ACCENT
-				button.TextColor3 = TERM_ACCENT_TEXT
-				task.delay(0.12, function()
-					if button.Parent then
-						button.BackgroundColor3 = TERM_ROW_HOVER
-						button.TextColor3 = TERM_ACCENT
-					end
-				end)
-				safeTask(row.Callback)
-			end)
+			applyRowState(button, row)
 		end
+		TeleportMenu.Rows.CanvasPosition = keepScroll
+		updateStatus(#rows)
 	end
 
 	local function closeTeleportSideMenu(skipPreferenceSave)
@@ -8808,7 +8953,8 @@ end
 		TeleportMenu.Rows = nil
 		TeleportMenu.Status = nil
 		TeleportMenu.TabButtons = {}
-		TeleportMenu.LastRowsSignature = nil
+		TeleportMenu.Buttons = {}
+		TeleportMenu.RenderTab = nil
 	end
 
 	local function openTeleportSideMenu()
@@ -8906,6 +9052,8 @@ end
 		tabLayout.Padding = UDim.new(0, 5)
 		tabLayout.Parent = tabBar
 		TeleportMenu.TabButtons = {}
+		TeleportMenu.Buttons = {}
+		TeleportMenu.RenderTab = nil
 		for index, tabName in ipairs(TELEPORT_TABS) do
 			local tabButton = Instance.new("TextButton")
 			tabButton.Name = "Part"
@@ -8926,7 +9074,6 @@ end
 			tabButton.Activated:Connect(function()
 				TeleportMenu.ActiveTab = tabName
 				Preferences.TeleportMenuTab = tabName
-				TeleportMenu.LastRowsSignature = nil
 				queueSavePreferences()
 				renderTeleportMenuRows()
 			end)
@@ -8975,7 +9122,6 @@ end
 		TeleportMenu.Rows = rows
 		TeleportMenu.Status = status
 		TeleportMenu.ActiveTab = Preferences.TeleportMenuTab or TeleportMenu.ActiveTab or "Items"
-		TeleportMenu.LastRowsSignature = nil
 		Preferences.TeleportMenuOpen = true
 		queueSavePreferences()
 		registerHubGui(screenGui)
@@ -9001,17 +9147,27 @@ end
 				task.wait(0.5)
 			end
 		end)
+		-- light diff refresh, no rebuild, no scroll reset
+		task.spawn(function()
+			while TeleportMenu.Gui == screenGui and screenGui.Parent do
+				if TeleportMenu.ActiveTab == "Items" or TeleportMenu.ActiveTab == "Tools" then
+					renderTeleportMenuRows()
+				end
+				task.wait(1.2)
+			end
+		end)
+		-- status ticker keeps the lock countdown honest
+		task.spawn(function()
+			while TeleportMenu.Gui == screenGui and screenGui.Parent do
+				updateStatus(#TeleportMenu.Rows:GetChildren() - 2)
+				task.wait(0.25)
+			end
+		end)
 		TeleportMenu.PlayerAddedConnection = Players.PlayerAdded:Connect(function()
 			if TeleportMenu.ActiveTab == "Players" then task.defer(renderTeleportMenuRows) end
 		end)
 		TeleportMenu.PlayerRemovingConnection = Players.PlayerRemoving:Connect(function()
 			if TeleportMenu.ActiveTab == "Players" then task.defer(renderTeleportMenuRows) end
-		end)
-		task.spawn(function()
-			while TeleportMenu.Gui == screenGui and screenGui.Parent do
-				if TeleportMenu.ActiveTab == "Items" or TeleportMenu.ActiveTab == "Tools" then renderTeleportMenuRows() end
-				task.wait(3)
-			end
 		end)
 	end
 
